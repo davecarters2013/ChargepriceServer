@@ -1,0 +1,17 @@
+[Unit]
+Description=Chargeprice Route & Ladestopp Server (FastAPI + Playwright)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/chargeprice
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/chargeprice/ms-playwright
+EnvironmentFile=/opt/chargeprice/.env
+ExecStart=/opt/chargeprice/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

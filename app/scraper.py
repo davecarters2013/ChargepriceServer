@@ -1,0 +1,755 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+import unicodedata
+from typing import Optional
+from urllib.parse import parse_qs, urlparse
+
+from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+
+from app.cards import match_tariff_to_user_cards, tariff_sort_key
+from app.config import settings
+from app.models import (
+    CardsConfig,
+    ChargingStopInput,
+    ExtractedTariff,
+    StopAnalysisResult,
+    VehicleSpec,
+)
+
+logger = logging.getLogger("chargeprice.scraper")
+
+CHARGEPRICE_MAP_URL = "https://www.chargeprice.app/map"
+
+
+def _norm_ascii(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower().strip()
+
+
+def _parse_first_float(text: str) -> Optional[float]:
+    if not text:
+        return None
+    m = re.search(r"(\d+(?:[.,]\d+)?)", text)
+    if not m:
+        return None
+    return float(m.group(1).replace(",", "."))
+
+
+def _parse_monthly_fee(texts: list[str]) -> Optional[float]:
+    joined = " | ".join(texts)
+    m = re.search(
+        r"(?:base\s*fee|grundgeb[üu]hr|monthly|monat)[^\d]{0,15}(\d+(?:[.,]\d+)?)",
+        joined,
+        re.IGNORECASE,
+    )
+    if m:
+        return float(m.group(1).replace(",", "."))
+    m2 = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:€|eur)?\s*/\s*(?:month|monat)", joined, re.IGNORECASE)
+    if m2:
+        return float(m2.group(1).replace(",", "."))
+    return None
+
+
+class ChargepriceBrowserWorker:
+    """Persistenter Playwright-Chromium-Worker für www.chargeprice.app."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._playwright: Optional[Playwright] = None
+        self._context: Optional[BrowserContext] = None
+        self._page: Optional[Page] = None
+        self._authenticated: bool = False
+
+    @property
+    def is_authenticated(self) -> bool:
+        return self._authenticated
+
+    async def start(self) -> None:
+        if self._context is not None:
+            return
+        profile_dir = settings.data_dir / "browser_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+
+        self._playwright = await async_playwright().start()
+        launch_kwargs = dict(
+            user_data_dir=str(profile_dir),
+            headless=settings.headless,
+            viewport={"width": 1366, "height": 840},
+            locale="de-DE",
+            args=[
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ],
+        )
+        if settings.browser_executable_path:
+            launch_kwargs["executable_path"] = settings.browser_executable_path
+
+        try:
+            self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+        except Exception:
+            import shutil
+            sys_browser = (
+                shutil.which("chromium")
+                or shutil.which("chromium-browser")
+                or shutil.which("google-chrome")
+            )
+            if not sys_browser or "executable_path" in launch_kwargs:
+                raise
+            launch_kwargs["executable_path"] = sys_browser
+            self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+        self._context.set_default_timeout(settings.navigation_timeout_ms)
+        pages = self._context.pages
+        self._page = pages[0] if pages else await self._context.new_page()
+
+    async def stop(self) -> None:
+        async with self._lock:
+            if self._context is not None:
+                await self._context.close()
+                self._context = None
+                self._page = None
+            if self._playwright is not None:
+                await self._playwright.stop()
+                self._playwright = None
+
+    async def _get_page(self) -> Page:
+        if self._context is None or self._page is None or self._page.is_closed():
+            await self.start()
+        assert self._page is not None
+        return self._page
+
+    async def _dismiss_modals(self, page: Page) -> None:
+        """Schließt Tracking-/Willkommens- oder Premium-Popups auf chargeprice.app."""
+        try:
+            dialog = page.locator("#messageDialog")
+            if not await dialog.is_visible():
+                return
+
+            tracking_cb = page.locator("#messageDialog input#allowTracking")
+            if await tracking_cb.is_visible():
+                if await tracking_cb.is_checked():
+                    await tracking_cb.uncheck()
+
+            for btn_sel in (
+                "#messageDialog button.welcome-later",
+                "#messageDialog .premium-hero-close",
+                "#messageDialog button.popup-header-close",
+            ):
+                btn = page.locator(btn_sel).first
+                if await btn.is_visible():
+                    await btn.click()
+                    await page.wait_for_timeout(350)
+                    return
+        except Exception as exc:
+            logger.debug("Modal-Dismiss Hinweis: %s", exc)
+
+    async def _check_auth_state(self, page: Page) -> bool:
+        """Prüft, ob der Nutzer auf chargeprice.app eingeloggt ist."""
+        has_login_prompt = await page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('a, button, span, label, div'));
+                return els.some(el => {
+                    if (el.children.length > 3) return false;
+                    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    if (!txt || txt.length > 60) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0 || r.top > 100) return false;
+                    return /(login|log in|sign in|anmelden|einloggen|registrieren|register)/i.test(txt);
+                });
+            }"""
+        )
+        self._authenticated = not has_login_prompt
+        return self._authenticated
+
+    async def _ensure_login(self, page: Page) -> bool:
+        """Loggt sich optional mit CHARGEPRICE_EMAIL / CHARGEPRICE_PASSWORD ein."""
+        if not settings.chargeprice_email or not settings.chargeprice_password:
+            await self._check_auth_state(page)
+            return self._authenticated
+
+        if await self._check_auth_state(page):
+            return True
+
+        logger.info("Führe Chargeprice-Login über Web-Formular durch...")
+        clicked = await page.evaluate(
+            """() => {
+                const els = Array.from(document.querySelectorAll('a, button, span, label, div'));
+                const target = els.find(el => {
+                    if (el.children.length > 3) return false;
+                    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0 && r.top <= 100 && txt.length <= 60 &&
+                        /(login|log in|sign in|anmelden|einloggen)/i.test(txt);
+                });
+                if (target) { target.click(); return true; }
+                return false;
+            }"""
+        )
+        if not clicked:
+            return False
+
+        email_input = page.locator('form#sign_in input[name="sign_in_email"]')
+        pw_input = page.locator('form#sign_in input[name="sign_in_password"]')
+        submit_btn = page.locator('form#sign_in button[type="submit"]')
+
+        await email_input.wait_for(state="visible", timeout=8000)
+        await email_input.fill(settings.chargeprice_email)
+        await pw_input.fill(settings.chargeprice_password)
+        await submit_btn.click()
+
+        await page.wait_for_timeout(2500)
+        await self._dismiss_modals(page)
+        return await self._check_auth_state(page)
+
+    async def _ensure_vehicle(self, page: Page, vehicle: VehicleSpec) -> None:
+        """Wählt das gewünschte Fahrzeug (z. B. Skoda Enyaq 85) aus, falls noch nicht aktiv."""
+        await self._ensure_explore_panel(page)
+        card = page.locator("#preferences #vehicleInfo .vehicle-card").first
+        if not await card.is_visible():
+            return
+
+        current_text = _norm_ascii(await card.inner_text())
+        brand_norm = _norm_ascii(vehicle.brand)
+        model_norm = _norm_ascii(vehicle.model)
+        model_root = model_norm.split()[0] if model_norm else ""
+
+        if brand_norm in current_text and model_norm in current_text:
+            return
+
+        logger.info("Setze Fahrzeug in Chargeprice auf %s %s (%s)...", vehicle.brand, vehicle.model, vehicle.variant)
+        await card.click()
+        await page.wait_for_timeout(600)
+
+        # 1. Marke wählen
+        search_inputs = page.locator("#vehicleSelectionContent input.vehicle-selection-search")
+        if await search_inputs.count() > 0 and await search_inputs.first.is_visible():
+            await search_inputs.first.fill(vehicle.brand)
+            await page.wait_for_timeout(400)
+
+        clicked_brand = await self._click_vehicle_row(page, [brand_norm])
+        if not clicked_brand:
+            logger.warning("Fahrzeugmarke '%s' nicht gefunden – behalte aktuelle Auswahl.", vehicle.brand)
+            return
+        await page.wait_for_timeout(500)
+
+        # 2. Modell wählen
+        if await search_inputs.count() > 0 and await search_inputs.first.is_visible():
+            await search_inputs.first.fill(vehicle.model)
+            await page.wait_for_timeout(400)
+            rows_count = await page.locator("#vehicleSelectionContent .vehicle-selection-row:visible").count()
+            if rows_count == 0 and model_root:
+                await search_inputs.first.fill(model_root)
+                await page.wait_for_timeout(400)
+
+        clicked_model = await self._click_vehicle_row(page, [model_norm, model_root])
+        if not clicked_model:
+            logger.warning("Fahrzeugmodell '%s' nicht gefunden.", vehicle.model)
+            return
+        await page.wait_for_timeout(500)
+
+        # 3. Variante wählen (falls Liste angezeigt wird)
+        variant_rows = page.locator("#vehicleSelectionContent .vehicle-selection-row:visible")
+        if await variant_rows.count() > 0:
+            variant_norm = _norm_ascii(vehicle.variant)
+            await self._click_vehicle_row(page, [variant_norm], fallback_first=True)
+            await page.wait_for_timeout(600)
+
+    async def _click_vehicle_row(
+        self,
+        page: Page,
+        needles: list[str],
+        fallback_first: bool = False,
+    ) -> bool:
+        rows = page.locator("#vehicleSelectionContent .vehicle-selection-row")
+        count = await rows.count()
+        first_visible_idx: Optional[int] = None
+        for idx in range(count):
+            row = rows.nth(idx)
+            if not await row.is_visible():
+                continue
+            if first_visible_idx is None:
+                first_visible_idx = idx
+            txt = _norm_ascii(await row.inner_text())
+            for needle in needles:
+                if needle and needle in txt:
+                    await row.click()
+                    return True
+        if fallback_first and first_visible_idx is not None:
+            await rows.nth(first_visible_idx).click()
+            return True
+        return False
+
+    async def _ensure_explore_panel(self, page: Page) -> None:
+        search_box = page.locator("#preferences #searchContent input#search-box").first
+        if await search_box.is_visible():
+            return
+        # Klick auf "Explore" / ersten Tab im linken Panel
+        await page.evaluate(
+            """() => {
+                const tabs = Array.from(document.querySelectorAll('#preferences button, #preferences a, #preferences span, #preferences div'));
+                const explore = tabs.find(el => /^(explore|erkunden|karte|map)$/i.test((el.textContent || '').trim()));
+                if (explore) explore.click();
+            }"""
+        )
+        await page.wait_for_timeout(300)
+
+    async def _open_station_for_stop(
+        self,
+        page: Page,
+        stop: ChargingStopInput,
+        min_power_kw: float,
+    ) -> None:
+        if stop.poi_id:
+            url = f"{CHARGEPRICE_MAP_URL}?poi_id={stop.poi_id}&poi_source=chargeprice"
+            await page.goto(url, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1500)
+            await self._dismiss_modals(page)
+            await page.locator("#sidebar #pricesContent").wait_for(state="visible", timeout=12000)
+            return
+
+        await self._ensure_explore_panel(page)
+        search_box = page.locator("#preferences #searchContent input#search-box").first
+        await search_box.wait_for(state="visible", timeout=10000)
+        coord_query = f"{stop.lat:.6f}, {stop.lon:.6f}"
+        await search_box.click()
+        await search_box.fill(coord_query)
+        await search_box.press("Enter")
+
+        # Warte auf roten Such-Pin & Laden der umliegenden Stations-Marker
+        try:
+            await page.locator('img.leaflet-marker-icon[src*="search.svg"]').wait_for(
+                state="visible", timeout=7000
+            )
+        except Exception:
+            logger.debug("Such-Pin nicht explizit erschienen für %s", coord_query)
+
+        await page.wait_for_timeout(2000)
+
+        # Falls bei hohem Zoom kein Marker im Ausschnitt liegt, bis zu 2 Stufen herauszoomen
+        for _ in range(2):
+            marker_count = await page.locator(".leaflet-marker-pane .cp-map-dot-marker").count()
+            if marker_count > 0:
+                break
+            zoom_out = page.locator(".leaflet-control-zoom-out").first
+            if await zoom_out.is_visible():
+                await zoom_out.click()
+                await page.wait_for_timeout(1500)
+
+        target_marker = await page.evaluate(
+            """(minPowerKw) => {
+                const pin = document.querySelector('img.leaflet-marker-icon[src*="search.svg"]');
+                const mapEl = document.querySelector('.leaflet-container') || document.body;
+                const mapRect = mapEl.getBoundingClientRect();
+                let refX = mapRect.left + mapRect.width / 2;
+                let refY = mapRect.top + mapRect.height / 2;
+                if (pin) {
+                    const pr = pin.getBoundingClientRect();
+                    if (pr.width > 0 && pr.height > 0) {
+                        refX = pr.left + pr.width / 2;
+                        refY = pr.bottom;
+                    }
+                }
+
+                const markers = Array.from(document.querySelectorAll('.leaflet-marker-pane .cp-map-dot-marker'));
+                const candidates = markers.map((el, index) => {
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) return null;
+                    const cx = r.left + r.width / 2;
+                    const cy = r.top + r.height / 2;
+                    const dist = Math.hypot(cx - refX, cy - refY);
+                    const dot = el.querySelector('.cp-map-dot-marker-dot');
+                    const style = ((dot && dot.getAttribute('style')) || '').toLowerCase();
+
+                    let estPower = 22;
+                    if ((style.includes('#006cb8') || style.includes('0, 108, 184')) &&
+                        !style.includes('#c2e3fd') && !style.includes('194, 227, 253')) {
+                        estPower = 150;
+                    } else if (style.includes('#0497ff') || style.includes('4, 151, 255')) {
+                        estPower = 75;
+                    } else if (style.includes('#c79b28') || style.includes('199, 155, 40')) {
+                        estPower = 150; // Promoted Station
+                    } else if (style.includes('#c2e3fd') || style.includes('194, 227, 253')) {
+                        estPower = 11;
+                    }
+                    return { index, cx, cy, dist, estPower };
+                }).filter(Boolean);
+
+                if (candidates.length === 0) return null;
+
+                // Bevorzuge DC-Schnelllader (>= minPowerKw) in unmittelbarer Nähe des GPS-Punkts (<= 160 px)
+                const nearbyFast = candidates
+                    .filter(c => c.estPower >= minPowerKw && c.dist <= 160)
+                    .sort((a, b) => a.dist - b.dist);
+                if (nearbyFast.length > 0) return nearbyFast[0];
+
+                const anyFast = candidates
+                    .filter(c => c.estPower >= minPowerKw)
+                    .sort((a, b) => a.dist - b.dist);
+                if (anyFast.length > 0 && anyFast[0].dist <= 320) return anyFast[0];
+
+                candidates.sort((a, b) => a.dist - b.dist);
+                return candidates[0];
+            }""",
+            min_power_kw,
+        )
+
+        if not target_marker:
+            raise RuntimeError(
+                f"Keine Ladestation auf der Chargeprice-Karte nahe ({stop.lat:.5f}, {stop.lon:.5f}) gefunden."
+            )
+
+        idx = int(target_marker["index"])
+        marker_loc = page.locator(".leaflet-marker-pane .cp-map-dot-marker").nth(idx)
+        prev_url = page.url
+
+        await marker_loc.click(force=True)
+        await page.wait_for_timeout(1200)
+        await self._dismiss_modals(page)
+
+        # Fallback per direktem Mausklick auf Marker-Koordinate, falls Sidebar nicht geöffnet wurde
+        if page.url == prev_url and not await page.locator("#sidebar #pricesContent").is_visible():
+            await page.mouse.click(float(target_marker["cx"]), float(target_marker["cy"]))
+            await page.wait_for_timeout(1200)
+            await self._dismiss_modals(page)
+
+        await page.locator("#sidebar #pricesContent").wait_for(state="visible", timeout=10000)
+        await page.wait_for_timeout(800)
+
+    async def _set_soc_range(self, page: Page, start_soc: int, target_soc: int) -> None:
+        """Passt den SoC-Bereich (z. B. 20-80%) über die noUiSlider-Handles an, falls abweichend."""
+        req_start = max(5, min(90, round(start_soc / 5) * 5))
+        req_target = max(req_start + 5, min(100, round(target_soc / 5) * 5))
+
+        range_loc = page.locator("#chargeSummaryBatteryRange").first
+        if await range_loc.is_visible():
+            txt = await range_loc.inner_text()
+            m = re.search(r"(\d+)\s*-\s*(\d+)", txt)
+            if m and int(m.group(1)) == req_start and int(m.group(2)) == req_target:
+                return
+
+        edit_btn = page.locator("#batteryRangeEditButton .charge-summary-edit").first
+        if not await edit_btn.is_visible():
+            return
+        await edit_btn.click()
+        await page.wait_for_timeout(350)
+
+        for selector, desired in (
+            ("#batteryRange .noUi-handle-lower", req_start),
+            ("#batteryRange .noUi-handle-upper", req_target),
+        ):
+            handle = page.locator(selector).first
+            if not await handle.is_visible():
+                continue
+            await handle.focus()
+            for _ in range(22):
+                val_str = await handle.get_attribute("aria-valuenow")
+                if val_str is None:
+                    break
+                cur = round(float(val_str))
+                if cur == desired:
+                    break
+                key = "ArrowRight" if cur < desired else "ArrowLeft"
+                await page.keyboard.press(key)
+                await page.wait_for_timeout(40)
+
+        await page.wait_for_timeout(900)
+
+    async def _list_and_pick_connectors(
+        self,
+        page: Page,
+        preferred_plug: str,
+        min_power_kw: float,
+    ) -> tuple[list[str], list[int]]:
+        """Liest alle Stecker-Pills (#select-charge-point span.cp-button) und liefert passende Indizes."""
+        pills_data = await page.evaluate(
+            """() => {
+                const pills = Array.from(document.querySelectorAll('#select-charge-point span.cp-button'));
+                return pills.map((el, idx) => {
+                    const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                    const active = el.classList.contains('pc-main');
+                    return { idx, text, active };
+                });
+            }"""
+        )
+        available = [p["text"] for p in pills_data]
+        want_plug = preferred_plug.strip().lower()
+
+        scored: list[tuple[int, float, int]] = []
+        for p in pills_data:
+            txt_low = p["text"].lower()
+            kw = _parse_first_float(txt_low) or 0.0
+            plug_match = 1 if (want_plug and want_plug in txt_low) else 0
+            min_ok = 1 if kw >= min_power_kw else 0
+            scored.append((plug_match * 2 + min_ok, kw, int(p["idx"])))
+
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        candidate_indices = [item[2] for item in scored] if scored else []
+        return available, candidate_indices
+
+    async def _extract_tariffs_from_dom(
+        self,
+        page: Page,
+    ) -> tuple[list[ExtractedTariff], int, Optional[float]]:
+        """
+        Extrahiert alle sichtbaren Tarife sowohl im Modus 'kwh' (€/kWh) als auch 'total' (Gesamtpreis €),
+        sowie Anzahl und günstigsten Preis eventuell gesperrter Tarife (.price-row-locked).
+        """
+        mode_select = page.locator("select.price-mode-select").first
+        has_mode_select = await mode_select.is_visible()
+
+        if has_mode_select:
+            await mode_select.select_option("kwh")
+            await page.wait_for_timeout(350)
+
+        raw_kwh = await self._read_price_rows_js(page)
+
+        raw_total: list[dict] = []
+        if has_mode_select:
+            await mode_select.select_option("total")
+            await page.wait_for_timeout(350)
+            raw_total = await self._read_price_rows_js(page)
+            await mode_select.select_option("kwh")
+
+        visible_tariffs: list[ExtractedTariff] = []
+        locked_count = 0
+        lowest_locked_kwh: Optional[float] = None
+
+        for i, row in enumerate(raw_kwh):
+            total_row = raw_total[i] if i < len(raw_total) else {}
+            kwh_val = _parse_first_float(row.get("priceText", ""))
+            tot_val = _parse_first_float(total_row.get("priceText", ""))
+
+            if row.get("locked"):
+                locked_count += 1
+                if kwh_val is not None:
+                    if lowest_locked_kwh is None or kwh_val < lowest_locked_kwh:
+                        lowest_locked_kwh = kwh_val
+                continue
+
+            notes_list: list[str] = list(row.get("notes") or [])
+            monthly_fee = _parse_monthly_fee(notes_list)
+
+            visible_tariffs.append(
+                ExtractedTariff(
+                    tariff_name=row.get("tariffName") or "Unbekannter Tarif",
+                    provider_name=row.get("providerName") or "",
+                    section=row.get("section") or "",
+                    price_eur_per_kwh=kwh_val,
+                    total_price_eur=tot_val,
+                    raw_price_kwh_text=row.get("priceText") or "",
+                    raw_total_price_text=total_row.get("priceText") or "",
+                    monthly_fee_eur=monthly_fee,
+                    blocking_fee_note=row.get("feeNote") or None,
+                    tags=notes_list,
+                )
+            )
+
+        return visible_tariffs, locked_count, lowest_locked_kwh
+
+    async def _read_price_rows_js(self, page: Page) -> list[dict]:
+        return await page.evaluate(
+            """() => {
+                const container = document.querySelector('#prices');
+                if (!container) return [];
+                let currentSection = '';
+                const out = [];
+
+                const walk = (root) => {
+                    for (const child of Array.from(root.children)) {
+                        if (child.classList.contains('price-header')) {
+                            const titleEl = child.querySelector('.price-section-title') || child;
+                            currentSection = (titleEl.textContent || '').trim();
+                            continue;
+                        }
+                        if (child.classList.contains('price-row')) {
+                            const locked = child.classList.contains('price-row-locked') ||
+                                Boolean(child.querySelector('.price-locked-blur, .fa-lock'));
+                            const tariffEl = child.querySelector('.price-flex-left .tariff-name');
+                            const empAttr = child.getAttribute('data-emp-name') || '';
+                            const leftLabels = Array.from(child.querySelectorAll('.price-flex-left > label'))
+                                .map(l => (l.textContent || '').trim())
+                                .filter(Boolean);
+                            const providerName = empAttr || leftLabels[0] || '';
+                            const tagTexts = Array.from(child.querySelectorAll('.price-flex-left .w3-tag, .price-flex-left label.w3-block'))
+                                .map(el => (el.textContent || '').replace(/\\s+/g, ' ').trim())
+                                .filter(Boolean);
+
+                            const rightLabels = Array.from(child.querySelectorAll('.price-flex-right > label'))
+                                .map(l => (l.textContent || '').replace(/\\s+/g, ' ').trim())
+                                .filter(Boolean);
+
+                            out.push({
+                                section: currentSection,
+                                locked,
+                                tariffName: tariffEl ? (tariffEl.textContent || '').trim() : '',
+                                providerName,
+                                notes: tagTexts,
+                                priceText: rightLabels[0] || '',
+                                feeNote: rightLabels.slice(1).join(' | ')
+                            });
+                            continue;
+                        }
+                        if (child.children && child.children.length > 0) {
+                            walk(child);
+                        }
+                    }
+                };
+                walk(container);
+                return out;
+            }"""
+        )
+
+    async def analyze_stops(
+        self,
+        stops: list[ChargingStopInput],
+        vehicle: VehicleSpec,
+        cards_config: CardsConfig,
+        only_card_ids: Optional[list[str]] = None,
+    ) -> tuple[list[StopAnalysisResult], bool]:
+        async with self._lock:
+            page = await self._get_page()
+            await page.goto(CHARGEPRICE_MAP_URL, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1800)
+            await self._dismiss_modals(page)
+
+            authenticated = await self._ensure_login(page)
+            await self._ensure_vehicle(page, vehicle)
+
+            results: list[StopAnalysisResult] = []
+            for idx, stop in enumerate(stops, start=1):
+                start_soc = stop.start_soc if stop.start_soc is not None else settings.default_start_soc
+                target_soc = stop.target_soc if stop.target_soc is not None else settings.default_target_soc
+                min_power = stop.min_power_kw if stop.min_power_kw is not None else settings.default_min_power_kw
+                pref_plug = stop.preferred_plug or settings.default_plug
+
+                try:
+                    await self._open_station_for_stop(page, stop, min_power)
+                    await self._set_soc_range(page, start_soc, target_soc)
+
+                    station_name = (
+                        await page.locator("#sidebarHeader").first.inner_text()
+                        if await page.locator("#sidebarHeader").count() > 0
+                        else None
+                    )
+                    address = (
+                        await page.locator("#station-info > label").first.inner_text()
+                        if await page.locator("#station-info > label").count() > 0
+                        else None
+                    )
+                    operator_loc = page.locator("#station-info span.w3-tag:has(i.fa-sitemap) label").first
+                    operator = await operator_loc.inner_text() if await operator_loc.count() > 0 else None
+
+                    summary_loc = page.locator("#parameterNote .charge-summary").first
+                    charge_summary = await summary_loc.inner_text() if await summary_loc.count() > 0 else None
+
+                    cur_url = page.url
+                    parsed_qs = parse_qs(urlparse(cur_url).query)
+                    poi_id = (parsed_qs.get("poi_id") or [stop.poi_id])[0]
+
+                    available_connectors, candidate_indices = await self._list_and_pick_connectors(
+                        page, pref_plug, min_power
+                    )
+
+                    selected_connector_text: Optional[str] = None
+                    visible_tariffs: list[ExtractedTariff] = []
+                    matching_cards: list[ExtractedTariff] = []
+                    locked_count = 0
+                    lowest_locked_kwh: Optional[float] = None
+
+                    # Prüfe den besten passenden Stecker; falls dort keine eigene Karte greift
+                    # (z. B. 400 kW vs. 250 kW CCS am selben Standort), prüfe bis zu 2 passende Stecker.
+                    indices_to_try = candidate_indices[:2] if candidate_indices else [None]
+                    for pill_idx in indices_to_try:
+                        if pill_idx is not None:
+                            pill = page.locator("#select-charge-point span.cp-button").nth(pill_idx)
+                            if await pill.is_visible():
+                                cls = (await pill.get_attribute("class")) or ""
+                                if "pc-main" not in cls:
+                                    await pill.click()
+                                    await page.wait_for_timeout(900)
+                                selected_connector_text = (await pill.inner_text()).replace("\n", " ").strip()
+
+                        vis, l_cnt, l_min = await self._extract_tariffs_from_dom(page)
+                        matched_here: list[ExtractedTariff] = []
+                        for t in vis:
+                            m = match_tariff_to_user_cards(t, cards_config, only_card_ids)
+                            if m is not None:
+                                t.matched_card_id, t.matched_card_label = m
+                                matched_here.append(t)
+
+                        matched_here.sort(key=tariff_sort_key)
+                        vis.sort(key=tariff_sort_key)
+
+                        if not visible_tariffs or matched_here:
+                            visible_tariffs = vis
+                            matching_cards = matched_here
+                            locked_count = l_cnt
+                            lowest_locked_kwh = l_min
+
+                        if matching_cards:
+                            break
+
+                    notes: list[str] = []
+                    if locked_count > 0:
+                        notes.append(
+                            f"{locked_count} weitere Tarife sind in der kostenlosen Chargeprice-Webansicht "
+                            f"gesperrt (günstigster gesperrter Tarif ab "
+                            f"{lowest_locked_kwh:.2f} €/kWh). Hinterlege CHARGEPRICE_EMAIL und "
+                            f"CHARGEPRICE_PASSWORD (Chargeprice Premium) in .env, um alle Ladekarten freizuschalten."
+                            if lowest_locked_kwh is not None
+                            else f"{locked_count} weitere Tarife sind ohne Chargeprice-Premium-Login gesperrt."
+                        )
+                    if not matching_cards and visible_tariffs:
+                        notes.append(
+                            "Keine deiner aktivierten Karten aus my_cards.json unter den ungesperrten Tarifen gefunden."
+                        )
+
+                    results.append(
+                        StopAnalysisResult(
+                            stop_index=idx,
+                            input_name=stop.name,
+                            input_lat=stop.lat,
+                            input_lon=stop.lon,
+                            start_soc=start_soc,
+                            target_soc=target_soc,
+                            status="ok",
+                            station_name=station_name.strip() if station_name else None,
+                            operator=operator.strip() if operator else None,
+                            address=address.strip() if address else None,
+                            chargeprice_poi_id=poi_id,
+                            chargeprice_url=cur_url,
+                            selected_connector=selected_connector_text,
+                            available_connectors=available_connectors,
+                            charge_summary=charge_summary.strip() if charge_summary else None,
+                            cheapest_card=matching_cards[0] if matching_cards else None,
+                            matching_my_cards=matching_cards,
+                            cheapest_visible_overall=visible_tariffs[0] if visible_tariffs else None,
+                            visible_tariffs_count=len(visible_tariffs),
+                            locked_tariffs_count=locked_count,
+                            lowest_locked_price_eur_per_kwh=lowest_locked_kwh,
+                            notes=notes,
+                        )
+                    )
+                except Exception as exc:
+                    logger.exception("Fehler bei Ladestopp %d (%s, %s):", idx, stop.lat, stop.lon)
+                    results.append(
+                        StopAnalysisResult(
+                            stop_index=idx,
+                            input_name=stop.name,
+                            input_lat=stop.lat,
+                            input_lon=stop.lon,
+                            start_soc=start_soc,
+                            target_soc=target_soc,
+                            status="error",
+                            error_message=str(exc),
+                        )
+                    )
+
+            return results, authenticated
+
+
+browser_worker = ChargepriceBrowserWorker()

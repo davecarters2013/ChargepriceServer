@@ -1,0 +1,18 @@
+# Virtual environment
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# Secrets & local config
+.env
+
+# Runtime data, saved JSON results & Playwright browser profile
+data/routes/*.json
+data/latest.json
+data/browser_profile/
+data/debug_screenshots/
+
+# Keep directory placeholders
+!data/.gitkeep
+!data/routes/.gitkeep

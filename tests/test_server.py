@@ -1,0 +1,98 @@
+from pathlib import Path
+from fastapi.testclient import TestClient
+
+from app.cards import load_cards_config, match_tariff_to_user_cards
+from app.gpx_parser import parse_gpx_route_and_stops
+from app.main import app
+from app.models import ExtractedTariff
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def test_gpx_parser():
+    gpx_bytes = (BASE_DIR / "examples" / "sample_route.gpx").read_bytes()
+    name, route_pts, stops = parse_gpx_route_and_stops(gpx_bytes)
+    assert "Frankfurt" in name
+    assert len(route_pts) == 3
+    assert len(stops) == 1
+    assert abs(stops[0].lat - 50.0526) < 1e-4
+    assert stops[0].start_soc == 20
+    assert stops[0].target_soc == 80
+
+
+def test_card_matching_rules():
+    cfg = load_cards_config(BASE_DIR / "config" / "my_cards.json")
+
+    # 1. EWE Go Treffer
+    t_ewe = ExtractedTariff(
+        tariff_name="EWE Go Ladetarif",
+        provider_name="EWE Go",
+        price_eur_per_kwh=0.52,
+        total_price_eur=26.52,
+        monthly_fee_eur=0.0,
+    )
+    m_ewe = match_tariff_to_user_cards(t_ewe, cfg)
+    assert m_ewe is not None
+    assert m_ewe[0] == "ewe_go"
+
+    # 2. Business-Tarife werden automatisch ausgeschlossen
+    t_maingau_biz = ExtractedTariff(
+        tariff_name="MAINGAU Autostrom (Business)",
+        provider_name="MAINGAU Energie",
+        price_eur_per_kwh=0.67,
+    )
+    assert match_tariff_to_user_cards(t_maingau_biz, cfg) is None
+
+    # 3. Normaler MAINGAU Autostrom ohne Grundgebühr passt
+    t_maingau = ExtractedTariff(
+        tariff_name="MAINGAU Autostrom",
+        provider_name="MAINGAU Energie",
+        price_eur_per_kwh=0.59,
+        monthly_fee_eur=0.0,
+    )
+    m_mg = match_tariff_to_user_cards(t_maingau, cfg)
+    assert m_mg is not None
+    assert m_mg[0] == "maingau"
+
+    # 4. Abo-Tarif mit Monatsgebühr darf NICHT auf 0-€-Karte (enbw_s) matchen, wenn enbw_l deaktiviert ist
+    t_enbw_abo = ExtractedTariff(
+        tariff_name="EnBW mobility+ Ladetarif S / Spezial",
+        provider_name="EnBW",
+        price_eur_per_kwh=0.39,
+        monthly_fee_eur=11.99,
+    )
+    assert match_tariff_to_user_cards(t_enbw_abo, cfg) is None
+
+    # 5. Ad-hoc passt immer
+    t_adhoc = ExtractedTariff(
+        tariff_name="Ad-hoc",
+        provider_name="Fraport AG",
+        section="WALLET",
+        price_eur_per_kwh=0.63,
+        total_price_eur=32.13,
+    )
+    m_adhoc = match_tariff_to_user_cards(t_adhoc, cfg)
+    assert m_adhoc is not None
+    assert m_adhoc[0] == "ad_hoc"
+
+
+def test_health_and_cards_api():
+    client = TestClient(app)
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    assert r_health.json()["status"] == "ok"
+
+    r_cards = client.get("/api/cards")
+    assert r_cards.status_code == 200
+    assert len(r_cards.json()["cards"]) >= 10
+
+    r_ui = client.get("/")
+    assert r_ui.status_code == 200
+    assert "Chargeprice Route" in r_ui.text
+
+
+if __name__ == "__main__":
+    test_gpx_parser()
+    test_card_matching_rules()
+    test_health_and_cards_api()
+    print("ALL_UNIT_TESTS_PASSED")

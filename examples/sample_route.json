@@ -1,0 +1,24 @@
+{
+  "route_name": "Frankfurt Flughafen - München Nord",
+  "vehicle": {
+    "brand": "Skoda",
+    "model": "Enyaq 85",
+    "variant": "SUV"
+  },
+  "route_points": [
+    { "lat": 50.0526, "lon": 8.5694, "name": "Start Frankfurt Flughafen" },
+    { "lat": 49.4521, "lon": 11.0767, "name": "Zwischenpunkt Nürnberg" },
+    { "lat": 48.2188, "lon": 11.6247, "name": "Ziel München Allianz Arena" }
+  ],
+  "charging_stops": [
+    {
+      "name": "Ladestopp 1 – Frankfurt Flughafen",
+      "lat": 50.0526,
+      "lon": 8.5694,
+      "start_soc": 20,
+      "target_soc": 80,
+      "min_power_kw": 100,
+      "preferred_plug": "CCS"
+    }
+  ]
+}

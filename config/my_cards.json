@@ -1,0 +1,179 @@
+{
+  "_beschreibung": "Feste Liste deiner vorhandenen Ladekarten. Nur Karten mit 'enabled: true' werden bei der Suche nach der günstigsten Karte berücksichtigt.",
+  "always_include_adhoc": true,
+  "include_chargeprice_wallet_section": true,
+  "exclude_business_tariffs": true,
+  "cards": [
+    {
+      "id": "ewe_go",
+      "label": "EWE Go Ladetarif",
+      "enabled": true,
+      "match_tariff": ["ewe go"],
+      "match_provider": ["ewe go"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "enbw_s",
+      "label": "EnBW mobility+ Ladetarif S (ohne Grundgebühr)",
+      "enabled": true,
+      "match_tariff": ["ladetarif s", "mobility+ s", "standard-tarif", "enbw s"],
+      "match_provider": ["enbw"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "enbw_m",
+      "label": "EnBW mobility+ Ladetarif M",
+      "enabled": false,
+      "match_tariff": ["ladetarif m", "mobility+ m", "viellader-tarif", "enbw m"],
+      "match_provider": ["enbw"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": null
+    },
+    {
+      "id": "enbw_l",
+      "label": "EnBW mobility+ Ladetarif L",
+      "enabled": false,
+      "match_tariff": ["ladetarif l", "mobility+ l", "enbw l"],
+      "match_provider": ["enbw"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": null
+    },
+    {
+      "id": "aral_pulse_klassik",
+      "label": "Aral pulse Klassik / Standard (ohne Grundgebühr)",
+      "enabled": true,
+      "match_tariff": ["aral pulse", "klassik", "adac e-charge"],
+      "match_provider": ["aral pulse"],
+      "exclude_keywords": ["extra", "premium", "abo"],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "aral_pulse_extra",
+      "label": "Aral pulse Extra",
+      "enabled": false,
+      "match_tariff": ["extra"],
+      "match_provider": ["aral pulse"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": null
+    },
+    {
+      "id": "electroverse",
+      "label": "Octopus Electroverse",
+      "enabled": true,
+      "match_tariff": ["electroverse"],
+      "match_provider": ["octopus", "electroverse"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "cariqa",
+      "label": "Cariqa",
+      "enabled": true,
+      "match_tariff": ["cariqa"],
+      "match_provider": ["cariqa"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "maingau",
+      "label": "MAINGAU Autostrom",
+      "enabled": true,
+      "match_tariff": ["maingau autostrom", "autostrom"],
+      "match_provider": ["maingau"],
+      "exclude_keywords": ["energiekunden"],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "shell_card",
+      "label": "Shell Recharge",
+      "enabled": true,
+      "match_tariff": ["shell recharge"],
+      "match_provider": ["shell"],
+      "exclude_keywords": ["e-deal", "edeal"],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "tesla_free",
+      "label": "Tesla Supercharger (ohne Mitgliedschaft)",
+      "enabled": true,
+      "match_tariff": ["non-tesla", "pay as you go", "ohne mitgliedschaft", "pay per use", "supercharger", "ad-hoc"],
+      "match_provider": ["tesla"],
+      "exclude_keywords": ["membership", "mitgliedschaft"],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "tesla_member",
+      "label": "Tesla Supercharger Mitgliedschaft",
+      "enabled": false,
+      "match_tariff": ["membership", "mitgliedschaft", "member"],
+      "match_provider": ["tesla"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": null
+    },
+    {
+      "id": "powerpass_free",
+      "label": "Škoda Powerpass Charge Free",
+      "enabled": true,
+      "match_tariff": ["charge free", "powerpass free"],
+      "match_provider": ["powerpass", "skoda", "škoda"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "elli_base",
+      "label": "Elli Base (ohne Grundgebühr)",
+      "enabled": false,
+      "match_tariff": ["base", "drive free"],
+      "match_provider": ["elli"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "ionity_go",
+      "label": "IONITY Direct / Go (ohne Grundgebühr)",
+      "enabled": true,
+      "match_tariff": ["ionity direct", "ionity go", "ad-hoc"],
+      "match_provider": ["ionity"],
+      "exclude_keywords": ["passport"],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "ionity_passport",
+      "label": "IONITY Passport (Motion / Power)",
+      "enabled": false,
+      "match_tariff": ["passport"],
+      "match_provider": ["ionity"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": null
+    },
+    {
+      "id": "vattenfall_incharge",
+      "label": "Vattenfall InCharge",
+      "enabled": true,
+      "match_tariff": ["incharge"],
+      "match_provider": ["vattenfall", "incharge"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "freshmile",
+      "label": "Freshmile",
+      "enabled": false,
+      "match_tariff": ["freshmile"],
+      "match_provider": ["freshmile"],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    },
+    {
+      "id": "ad_hoc",
+      "label": "Ad-hoc / Direktzahlung (EC-/Kreditkarte an der Säule)",
+      "enabled": true,
+      "match_tariff": ["ad-hoc", "adhoc", "direct payment", "direktzahlung"],
+      "match_provider": [],
+      "exclude_keywords": [],
+      "max_monthly_fee_eur": 0.0
+    }
+  ]
+}
