@@ -131,3 +131,17 @@ class RouteAnalysisResponse(BaseModel):
     route_points: list[GpsPoint] = Field(default_factory=list)
     summary: RouteSummary
     stops: list[StopAnalysisResult]
+
+
+class JobStatusResponse(BaseModel):
+    job_id: str
+    status: str = Field(description="queued | running | completed | failed")
+    route_name: str
+    created_at: str
+    updated_at: str
+    completed_stops: int = 0
+    total_stops: int = 0
+    saved_json_file: Optional[str] = None
+    error: Optional[str] = None
+    result: Optional[RouteAnalysisResponse] = None
+

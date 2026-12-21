@@ -609,6 +609,7 @@ class ChargepriceBrowserWorker:
         vehicle: VehicleSpec,
         cards_config: CardsConfig,
         only_card_ids: Optional[list[str]] = None,
+        progress_callback=None,
     ) -> tuple[list[StopAnalysisResult], bool]:
         async with self._lock:
             page = await self._get_page()
@@ -748,6 +749,11 @@ class ChargepriceBrowserWorker:
                             error_message=str(exc),
                         )
                     )
+                if progress_callback is not None:
+                    try:
+                        progress_callback(idx, len(stops))
+                    except Exception:
+                        pass
 
             return results, authenticated
 

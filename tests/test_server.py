@@ -91,8 +91,32 @@ def test_health_and_cards_api():
     assert "Chargeprice Route" in r_ui.text
 
 
+def test_bearer_auth_and_cors():
+    from app.config import settings
+
+    old_token = settings.api_token
+    try:
+        settings.api_token = "geheimer-app-token"
+        client = TestClient(app)
+
+        # Ohne Token -> 401
+        assert client.get("/api/cards").status_code == 401
+        # Mit Authorization: Bearer -> 200
+        r_bearer = client.get(
+            "/api/cards",
+            headers={"Authorization": "Bearer geheimer-app-token", "Origin": "https://app.local"},
+        )
+        assert r_bearer.status_code == 200
+        assert "access-control-allow-origin" in r_bearer.headers
+        # Mit X-API-Token -> 200
+        assert client.get("/api/cards", headers={"X-API-Token": "geheimer-app-token"}).status_code == 200
+    finally:
+        settings.api_token = old_token
+
+
 if __name__ == "__main__":
     test_gpx_parser()
     test_card_matching_rules()
     test_health_and_cards_api()
+    test_bearer_auth_and_cors()
     print("ALL_UNIT_TESTS_PASSED")

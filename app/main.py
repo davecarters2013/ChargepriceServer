@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
 from app.cards import load_cards_config, save_cards_config
@@ -17,6 +20,7 @@ from app.gpx_parser import parse_gpx_route_and_stops
 from app.models import (
     AnalyzeRouteRequest,
     CardsConfig,
+    JobStatusResponse,
     RouteAnalysisResponse,
     RouteSummary,
     StopAnalysisResult,
@@ -32,17 +36,31 @@ logger = logging.getLogger("chargeprice.api")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
+# In-Memory Job-Status für asynchrone App-Aufrufe (Ergebnisse werden zusätzlich als JSON-Datei persistiert)
+_jobs: dict[str, JobStatusResponse] = {}
+
 
 def _slugify(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip()).strip("-").lower()
     return slug[:50] or "route"
 
 
-def verify_api_token(x_api_token: Optional[str] = Header(default=None)) -> None:
+def verify_api_token(
+    x_api_token: Optional[str] = Header(default=None),
+    authorization: Optional[str] = Header(default=None),
+) -> None:
     if not settings.api_token:
         return
-    if x_api_token != settings.api_token:
-        raise HTTPException(status_code=401, detail="Ungültiger oder fehlender X-API-Token")
+    bearer_token: Optional[str] = None
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization[7:].strip()
+
+    provided = x_api_token or bearer_token
+    if provided != settings.api_token:
+        raise HTTPException(
+            status_code=401,
+            detail="Ungültiger oder fehlender API-Token (Header 'X-API-Token' oder 'Authorization: Bearer <TOKEN>')",
+        )
 
 
 def _build_summary(stops: list[StopAnalysisResult]) -> RouteSummary:
@@ -52,8 +70,6 @@ def _build_summary(stops: list[StopAnalysisResult]) -> RouteSummary:
     total_cost = 0.0
     cost_count = 0
     per_stop_overview: list[dict] = []
-
-    # Aggregiere Kosten pro Karten-ID über alle Stopps
     card_coverage: dict[str, dict] = {}
 
     for s in stops:
@@ -145,6 +161,76 @@ def _persist_result_json(response: RouteAnalysisResponse) -> Path:
     return out_path
 
 
+async def _execute_route_analysis(
+    req: AnalyzeRouteRequest,
+    progress_callback=None,
+) -> RouteAnalysisResponse:
+    cards_cfg = load_cards_config(settings.cards_config_path)
+    vehicle = req.vehicle or VehicleSpec(
+        brand=settings.default_vehicle_brand,
+        model=settings.default_vehicle_model,
+        variant=settings.default_vehicle_variant,
+    )
+    active_ids = (
+        req.only_card_ids
+        if req.only_card_ids is not None
+        else [c.id for c in cards_cfg.cards if c.enabled]
+    )
+
+    stop_results, authenticated = await browser_worker.analyze_stops(
+        stops=req.charging_stops,
+        vehicle=vehicle,
+        cards_config=cards_cfg,
+        only_card_ids=req.only_card_ids,
+        progress_callback=progress_callback,
+    )
+
+    now = datetime.now(timezone.utc)
+    ts_str = now.strftime("%Y%m%d_%H%M%S")
+    route_id = f"{ts_str}_{_slugify(req.route_name)}"
+    rel_file = f"routes/{route_id}.json"
+
+    resp = RouteAnalysisResponse(
+        route_id=route_id,
+        route_name=req.route_name,
+        created_at=now.isoformat(),
+        saved_json_file=str(settings.data_dir / rel_file),
+        vehicle=vehicle,
+        chargeprice_authenticated=authenticated,
+        active_card_ids=active_ids,
+        route_points_count=len(req.route_points),
+        route_points=req.route_points,
+        summary=_build_summary(stop_results),
+        stops=stop_results,
+    )
+    _persist_result_json(resp)
+    return resp
+
+
+async def _run_background_job(job_id: str, req: AnalyzeRouteRequest) -> None:
+    job = _jobs[job_id]
+    job.status = "running"
+    job.updated_at = datetime.now(timezone.utc).isoformat()
+
+    def _on_progress(done: int, total: int) -> None:
+        job.completed_stops = done
+        job.total_stops = total
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+
+    try:
+        res = await _execute_route_analysis(req, progress_callback=_on_progress)
+        job.status = "completed"
+        job.completed_stops = len(req.charging_stops)
+        job.saved_json_file = res.saved_json_file
+        job.result = res
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+    except Exception as exc:
+        logger.exception("Hintergrund-Job %s fehlgeschlagen:", job_id)
+        job.status = "failed"
+        job.error = str(exc)
+        job.updated_at = datetime.now(timezone.utc).isoformat()
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     (settings.data_dir / "routes").mkdir(parents=True, exist_ok=True)
@@ -155,11 +241,20 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="Chargeprice Route & Ladestopp Server",
     description=(
-        "Nimmt eine GPS-Route inkl. Ladestopps entgegen, prüft jeden Stopp auf www.chargeprice.app "
-        "gegen deine feste Ladekarten-Liste und speichert die günstigste Karte in einer JSON-Datei."
+        "REST-API für externe Apps (z. B. Android / E-Nav): Nimmt eine GPS-Route inkl. Ladestopps "
+        "synchron oder asynchron entgegen, prüft jeden Stopp auf www.chargeprice.app gegen deine "
+        "feste Ladekarten-Liste und speichert die günstigste Karte in einer JSON-Datei."
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 
@@ -175,6 +270,7 @@ async def health() -> dict:
     enabled_cards = [c.id for c in cards_cfg.cards if c.enabled]
     return {
         "status": "ok",
+        "api_token_required": bool(settings.api_token),
         "chargeprice_login_configured": bool(settings.chargeprice_email and settings.chargeprice_password),
         "chargeprice_authenticated": browser_worker.is_authenticated,
         "default_vehicle": {
@@ -205,46 +301,48 @@ async def update_cards(new_config: CardsConfig) -> CardsConfig:
     dependencies=[Depends(verify_api_token)],
 )
 async def analyze_route(req: AnalyzeRouteRequest) -> RouteAnalysisResponse:
-    cards_cfg = load_cards_config(settings.cards_config_path)
-    vehicle = req.vehicle or VehicleSpec(
-        brand=settings.default_vehicle_brand,
-        model=settings.default_vehicle_model,
-        variant=settings.default_vehicle_variant,
-    )
+    """Synchroner Endpunkt: wartet bis alle Ladestopps geprüft sind und gibt direkt das JSON zurück."""
+    return await _execute_route_analysis(req)
 
-    active_ids = (
-        req.only_card_ids
-        if req.only_card_ids is not None
-        else [c.id for c in cards_cfg.cards if c.enabled]
-    )
 
-    stop_results, authenticated = await browser_worker.analyze_stops(
-        stops=req.charging_stops,
-        vehicle=vehicle,
-        cards_config=cards_cfg,
-        only_card_ids=req.only_card_ids,
-    )
-
-    now = datetime.now(timezone.utc)
-    ts_str = now.strftime("%Y%m%d_%H%M%S")
-    route_id = f"{ts_str}_{_slugify(req.route_name)}"
-    rel_file = f"routes/{route_id}.json"
-
-    resp = RouteAnalysisResponse(
-        route_id=route_id,
+@app.post(
+    "/api/jobs",
+    response_model=JobStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(verify_api_token)],
+)
+async def create_route_job(req: AnalyzeRouteRequest) -> JobStatusResponse:
+    """
+    Asynchroner Endpunkt für externe Apps (verhindert Timeouts bei langen Routen / Mobilfunk):
+    Nimmt Route + Ladestopps sofort an, startet die Chargeprice-Abfrage im Hintergrund
+    und speichert das Ergebnis automatisch als JSON-Datei.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    job_id = uuid.uuid4().hex[:12]
+    job = JobStatusResponse(
+        job_id=job_id,
+        status="queued",
         route_name=req.route_name,
-        created_at=now.isoformat(),
-        saved_json_file=str(settings.data_dir / rel_file),
-        vehicle=vehicle,
-        chargeprice_authenticated=authenticated,
-        active_card_ids=active_ids,
-        route_points_count=len(req.route_points),
-        route_points=req.route_points,
-        summary=_build_summary(stop_results),
-        stops=stop_results,
+        created_at=now_iso,
+        updated_at=now_iso,
+        completed_stops=0,
+        total_stops=len(req.charging_stops),
     )
-    _persist_result_json(resp)
-    return resp
+    _jobs[job_id] = job
+    asyncio.create_task(_run_background_job(job_id, req))
+    return job
+
+
+@app.get(
+    "/api/jobs/{job_id}",
+    response_model=JobStatusResponse,
+    dependencies=[Depends(verify_api_token)],
+)
+async def get_route_job(job_id: str) -> JobStatusResponse:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job-ID nicht gefunden.")
+    return job
 
 
 @app.post(
@@ -277,7 +375,41 @@ async def analyze_gpx(
         route_points=route_points,
         charging_stops=stops,
     )
-    return await analyze_route(req)
+    return await _execute_route_analysis(req)
+
+
+@app.post(
+    "/api/jobs/gpx",
+    response_model=JobStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(verify_api_token)],
+)
+async def create_gpx_job(
+    file: UploadFile = File(..., description="GPX-Datei mit Route und Ladestopp-Wegpunkten (<wpt>)"),
+    start_soc: Optional[int] = Form(default=None),
+    target_soc: Optional[int] = Form(default=None),
+    min_power_kw: Optional[float] = Form(default=None),
+) -> JobStatusResponse:
+    raw_bytes = await file.read()
+    try:
+        route_name, route_points, stops = parse_gpx_route_and_stops(raw_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Ungültige GPX-Datei: {exc}") from exc
+
+    for s in stops:
+        if start_soc is not None and s.start_soc is None:
+            s.start_soc = start_soc
+        if target_soc is not None and s.target_soc is None:
+            s.target_soc = target_soc
+        if min_power_kw is not None and s.min_power_kw is None:
+            s.min_power_kw = min_power_kw
+
+    req = AnalyzeRouteRequest(
+        route_name=route_name,
+        route_points=route_points,
+        charging_stops=stops,
+    )
+    return await create_route_job(req)
 
 
 @app.get("/api/results", dependencies=[Depends(verify_api_token)])

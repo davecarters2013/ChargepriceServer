@@ -40,7 +40,14 @@ python3 -m venv "${APP_DIR}/venv"
 
 echo "==> [4/6] Playwright Headless Chromium + System-Libraries installieren..."
 export PLAYWRIGHT_BROWSERS_PATH="${APP_DIR}/ms-playwright"
-"${APP_DIR}/venv/bin/playwright" install --with-deps chromium
+ARCH="$(uname -m)"
+if [ "${ARCH}" = "aarch64" ] || [ "${ARCH}" = "arm64" ]; then
+  echo "    ARM64 erkannt (${ARCH}) – installiere zusätzlich Debian System-Chromium..."
+  apt-get install -y chromium
+  "${APP_DIR}/venv/bin/playwright" install --with-deps chromium || true
+else
+  "${APP_DIR}/venv/bin/playwright" install --with-deps chromium || apt-get install -y chromium
+fi
 
 echo "==> [5/6] systemd-Service chargeprice.service aktivieren..."
 cp "${APP_DIR}/chargeprice.service" /etc/systemd/system/chargeprice.service
