@@ -2,8 +2,8 @@
   "route_name": "Frankfurt Flughafen - München Nord",
   "vehicle": {
     "brand": "Skoda",
-    "model": "Enyaq 85",
-    "variant": "SUV"
+    "model": "Enyaq iV",
+    "variant": "80x 2023"
   },
   "route_points": [
     { "lat": 50.0526, "lon": 8.5694, "name": "Start Frankfurt Flughafen" },

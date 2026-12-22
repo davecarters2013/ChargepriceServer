@@ -15,8 +15,8 @@ class Settings(BaseSettings):
     chargeprice_password: str = ""
 
     default_vehicle_brand: str = "Skoda"
-    default_vehicle_model: str = "Enyaq 85"
-    default_vehicle_variant: str = "SUV"
+    default_vehicle_model: str = "Enyaq iV"
+    default_vehicle_variant: str = "80x 2023"
 
     default_start_soc: int = 20
     default_target_soc: int = 80

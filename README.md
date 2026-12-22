@@ -7,7 +7,7 @@ Server für einen **Proxmox-LXC-Container**, der eine **GPS-Route inklusive Lade
 ## Funktionsumfang
 
 - **Direkte Abfrage auf `www.chargeprice.app/map`**:
-  - Öffnet die Station per GPS-Koordinaten (`lat, lon`) oder direkter `poi_id`, bevorzugt DC-Schnelllader (`>= 50 kW` bzw. konfigurierbar), setzt dein Fahrzeug (Standard: **Škoda Enyaq 85 SUV**) sowie Start-/Ziel-SoC (z. B. `20 % -> 80 %`).
+  - Öffnet die Station per GPS-Koordinaten (`lat, lon`) oder direkter `poi_id`, bevorzugt DC-Schnelllader (`>= 50 kW` bzw. konfigurierbar), setzt dein Fahrzeug (Standard: **Škoda Enyaq iV 80x 2023, technisch gleich dem Coupé RS 2023**) sowie Start-/Ziel-SoC (z. B. `20 % -> 80 %`).
   - Liest sowohl den **Durchschnittspreis pro kWh (`€/kWh`)** als auch den **Gesamtpreis des Ladevorgangs (`€`)** aus.
 - **Feste Ladekarten-Liste (`config/my_cards.json`)**:
   - Vergleicht ausschließlich deine aktivierten eigenen Ladekarten (IDs kompatibel zu `e-nav-android`, z. B. `ewe_go`, `enbw_s`, `aral_pulse_klassik`, `electroverse`, `cariqa`, `maingau`, `shell_card`, `tesla_free`, `powerpass_free`, `ionity_go`, `vattenfall_incharge`, `ad_hoc`).
@@ -56,8 +56,8 @@ CHARGEPRICE_EMAIL=deine-mail@beispiel.de
 CHARGEPRICE_PASSWORD=dein-passwort
 
 DEFAULT_VEHICLE_BRAND=Skoda
-DEFAULT_VEHICLE_MODEL=Enyaq 85
-DEFAULT_VEHICLE_VARIANT=SUV
+DEFAULT_VEHICLE_MODEL=Enyaq iV
+DEFAULT_VEHICLE_VARIANT=80x 2023
 DEFAULT_START_SOC=20
 DEFAULT_TARGET_SOC=80
 ```

@@ -41,6 +41,11 @@ def _norm_ascii(text: str) -> str:
     return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower().strip()
 
 
+def _norm_words(text: str) -> str:
+    """Nur Wörter und Zahlen, damit '80x (2023)' und '80x\\n2023' gleich verglichen werden."""
+    return " ".join(re.findall(r"[a-z0-9]+", _norm_ascii(text)))
+
+
 def _parse_first_float(text: str) -> Optional[float]:
     if not text:
         return None
@@ -404,18 +409,19 @@ class ChargepriceBrowserWorker:
             return self._save_my_tariffs_cache(tariffs, authenticated=authenticated)
 
     async def _ensure_vehicle(self, page: Page, vehicle: VehicleSpec) -> None:
-        """Wählt das gewünschte Fahrzeug (z. B. Skoda Enyaq 85) aus, falls noch nicht aktiv."""
+        """Wählt das gewünschte Fahrzeug (z. B. Skoda Enyaq iV 80x 2023) aus, falls noch nicht aktiv."""
         await self._ensure_explore_panel(page)
         card = page.locator("#preferences #vehicleInfo .vehicle-card").first
         if not await card.is_visible():
             return
 
-        current_text = _norm_ascii(await card.inner_text())
-        brand_norm = _norm_ascii(vehicle.brand)
-        model_norm = _norm_ascii(vehicle.model)
+        current_text = _norm_words(await card.inner_text())
+        brand_norm = _norm_words(vehicle.brand)
+        model_norm = _norm_words(vehicle.model)
+        variant_norm = _norm_words(vehicle.variant)
         model_root = model_norm.split()[0] if model_norm else ""
 
-        if brand_norm in current_text and model_norm in current_text:
+        if brand_norm in current_text and model_norm in current_text and variant_norm in current_text:
             return
 
         logger.info("Setze Fahrzeug in Chargeprice auf %s %s (%s)...", vehicle.brand, vehicle.model, vehicle.variant)
@@ -452,7 +458,6 @@ class ChargepriceBrowserWorker:
         # 3. Variante wählen (falls Liste angezeigt wird)
         variant_rows = page.locator("#vehicleSelectionContent .vehicle-selection-row:visible")
         if await variant_rows.count() > 0:
-            variant_norm = _norm_ascii(vehicle.variant)
             await self._click_vehicle_row(page, [variant_norm], fallback_first=True)
             await page.wait_for_timeout(600)
 
@@ -465,16 +470,19 @@ class ChargepriceBrowserWorker:
         rows = page.locator("#vehicleSelectionContent .vehicle-selection-row")
         count = await rows.count()
         first_visible_idx: Optional[int] = None
+        visible_rows: list[tuple[int, str]] = []
         for idx in range(count):
             row = rows.nth(idx)
             if not await row.is_visible():
                 continue
             if first_visible_idx is None:
                 first_visible_idx = idx
-            txt = _norm_ascii(await row.inner_text())
-            for needle in needles:
+            visible_rows.append((idx, _norm_words(await row.inner_text())))
+        # Genauesten Suchbegriff zuerst über alle Zeilen prüfen, erst dann den allgemeineren
+        for needle in needles:
+            for idx, txt in visible_rows:
                 if needle and needle in txt:
-                    await row.click()
+                    await rows.nth(idx).click()
                     return True
         if fallback_first and first_visible_idx is not None:
             await rows.nth(first_visible_idx).click()

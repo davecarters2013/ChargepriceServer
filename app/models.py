@@ -13,8 +13,8 @@ class GpsPoint(BaseModel):
 
 class VehicleSpec(BaseModel):
     brand: str = "Skoda"
-    model: str = "Enyaq 85"
-    variant: str = "SUV"
+    model: str = "Enyaq iV"
+    variant: str = "80x 2023"
 
 
 class ChargingStopInput(BaseModel):
