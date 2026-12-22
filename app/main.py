@@ -39,6 +39,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 # In-Memory Job-Status für asynchrone App-Aufrufe (Ergebnisse werden zusätzlich als JSON-Datei persistiert)
 _jobs: dict[str, JobStatusResponse] = {}
+# Eingegangene Anfragen, solange sie noch wartend oder in Arbeit sind (für die Dashboard-Anzeige)
+_active_requests: dict[str, AnalyzeRouteRequest] = {}
 
 
 def _slugify(value: str) -> str:
@@ -240,6 +242,8 @@ async def _run_background_job(job_id: str, req: AnalyzeRouteRequest) -> None:
         job.status = "failed"
         job.error = str(exc)
         job.updated_at = datetime.now(timezone.utc).isoformat()
+    finally:
+        _active_requests.pop(job_id, None)
 
 
 @asynccontextmanager
@@ -368,8 +372,27 @@ async def create_route_job(req: AnalyzeRouteRequest) -> JobStatusResponse:
         total_stops=len(req.charging_stops),
     )
     _jobs[job_id] = job
+    _active_requests[job_id] = req
     asyncio.create_task(_run_background_job(job_id, req))
     return job
+
+
+@app.get("/api/jobs", dependencies=[Depends(verify_api_token)])
+async def list_route_jobs() -> dict:
+    """Letzte Anfragen (z. B. aus der E-Nav-App) seit Serverstart, neueste zuerst, ohne Ergebnisdaten."""
+    recent = list(_jobs.values())[-20:][::-1]
+    return {"jobs": [job.model_dump(exclude={"result"}) for job in recent]}
+
+
+@app.get("/api/jobs/current", dependencies=[Depends(verify_api_token)])
+async def get_current_route_request() -> dict:
+    """Aktuell abgefragte Route im Original-JSON; job_id und request sind null, wenn nichts läuft."""
+    # Der Browser arbeitet Anfragen der Reihe nach ab, die älteste offene ist also die aktuelle.
+    # Einzelstations-Abfragen (persist_json=False) sind keine Routen und werden übersprungen.
+    for job_id, req in _active_requests.items():
+        if req.persist_json:
+            return {"job_id": job_id, "request": req.model_dump(exclude_none=True)}
+    return {"job_id": None, "request": None}
 
 
 @app.get(

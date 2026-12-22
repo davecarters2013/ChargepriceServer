@@ -102,6 +102,23 @@
     th { color: var(--muted); font-weight: 600; }
     .price-ok { color: var(--green); font-weight: 700; }
     .note-warn { color: var(--amber); font-size: 0.82rem; margin-top: 0.35rem; }
+    .map {
+      display: none;
+      position: relative;
+      height: 380px;
+      margin-top: 0.75rem;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      background: #cbd5e1;
+    }
+    .map img { position: absolute; width: 256px; height: 256px; }
+    .map svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .map small {
+      position: absolute; right: 0; bottom: 0; padding: 0 0.35rem;
+      background: rgba(255,255,255,0.85); color: #0f172a; font-size: 0.7rem;
+    }
+    .map small a { color: #0369a1; }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     pre {
@@ -121,27 +138,45 @@
   </header>
 
   <main>
+    <section class="card full">
+      <h2>Anfragen aus der App (seit Serverstart)</h2>
+      <div id="jobsList" style="font-size:0.88rem;color:var(--muted);">Lade…</div>
+    </section>
+
+    <section class="card full">
+      <h2>Gespeicherte Routen</h2>
+      <div id="historyList" style="font-size:0.88rem;color:var(--muted);">Lade…</div>
+    </section>
+
+    <section class="card full" id="resultSection" style="display:none;">
+      <h2>Ergebnis: <span id="resFile"></span> — <a href="#" onclick="downloadShown(event)">JSON herunterladen</a></h2>
+      <div id="resSummary"></div>
+      <div id="resultMap" class="map"></div>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Chargeprice-Station</th>
+            <th>Stecker</th>
+            <th>Günstigste eigene Karte</th>
+            <th>Preis</th>
+            <th>Hinweis</th>
+          </tr>
+        </thead>
+        <tbody id="resTableBody"></tbody>
+      </table>
+      <details style="margin-top:1rem;">
+        <summary style="cursor:pointer;color:var(--muted);">Gespeicherte Roh-JSON anzeigen</summary>
+        <pre id="rawJsonOut"></pre>
+      </details>
+    </section>
+
     <section class="card">
       <h2>1. Route + Ladestopps per JSON prüfen</h2>
-      <textarea id="jsonInput">{
-  "route_name": "Frankfurt - München",
-  "vehicle": { "brand": "Skoda", "model": "Enyaq 85", "variant": "SUV" },
-  "route_points": [
-    { "lat": 50.0526, "lon": 8.5694 },
-    { "lat": 48.2188, "lon": 11.6247 }
-  ],
-  "charging_stops": [
-    {
-      "name": "Ladestopp 1 – Frankfurt Flughafen",
-      "lat": 50.0526,
-      "lon": 8.5694,
-      "start_soc": 20,
-      "target_soc": 80,
-      "min_power_kw": 100
-    }
-  ]
-}</textarea>
+      <p id="jsonInfo" style="font-size:0.83rem;color:var(--muted);margin:0.2rem 0 0.6rem;"></p>
+      <textarea id="jsonInput" placeholder="Leer, solange keine Route aus der App abgefragt wird. Eigenes JSON kannst du hier einfügen (Beispiel: examples/sample_route.json)."></textarea>
       <button id="runJsonBtn" onclick="submitJson()">Auf Chargeprice prüfen & JSON speichern</button>
+      <div id="currentMap" class="map"></div>
     </section>
 
     <section class="card">
@@ -188,52 +223,51 @@
       </details>
     </section>
 
-    <section class="card full" id="resultSection" style="display:none;">
-      <h2>aktuelles Ergebnis (<span id="resFile"></span>) — <a href="/api/results/latest" target="_blank">latest.json herunterladen</a></h2>
-      <div id="resSummary"></div>
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>Chargeprice-Station</th>
-            <th>Stecker</th>
-            <th>Günstigste eigene Karte</th>
-            <th>Preis</th>
-            <th>Hinweis</th>
-          </tr>
-        </thead>
-        <tbody id="resTableBody"></tbody>
-      </table>
-      <details style="margin-top:1rem;">
-        <summary style="cursor:pointer;color:var(--muted);">Gespeicherte Roh-JSON anzeigen</summary>
-        <pre id="rawJsonOut"></pre>
-      </details>
-    </section>
-
-    <section class="card full">
-      <h2>Gespeicherte JSON-Dateien auf dem Server</h2>
-      <div id="historyList" style="font-size:0.88rem;color:var(--muted);">Lade…</div>
-    </section>
   </main>
 
   <script>
     let cardsConfig = null;
+    let shownResult = null;
+
+    const esc = v => String(v ?? '').replace(/[&<>"']/g, ch => `&#${ch.charCodeAt(0)};`);
+
+    // Hängt den API-Token an, falls am Server API_TOKEN gesetzt ist, und fragt ihn bei Bedarf einmal ab
+    let apiToken = '';
+    try { apiToken = localStorage.getItem('apiToken') || ''; } catch (e) {}
+    let tokenAsked = false;
+    async function api(url, opts = {}) {
+      const send = () => window.fetch(url, {
+        ...opts,
+        headers: { ...(opts.headers || {}), ...(apiToken ? { 'X-API-Token': apiToken } : {}) }
+      });
+      let res = await send();
+      if (res.status === 401 && !tokenAsked) {
+        tokenAsked = true;
+        const entered = prompt('Der Server ist mit einem API-Token geschützt. Bitte API_TOKEN aus der .env eingeben:');
+        if (entered) {
+          apiToken = entered.trim();
+          try { localStorage.setItem('apiToken', apiToken); } catch (e) {}
+          res = await send();
+        }
+      }
+      return res;
+    }
 
     async function init() {
-      const h = await fetch('/api/health').then(r => r.json());
+      const h = await api('/api/health').then(r => r.json());
       const badge = document.getElementById('healthBadge');
       const srcLabel = h.card_source === 'chargeprice_my_tariffs'
         ? `Meine Tarife (${h.my_tariffs_count} gelesen)`
         : `${h.enabled_cards_count} Fallback-Karten`;
       badge.textContent = `${h.default_vehicle.brand} ${h.default_vehicle.model} · ${srcLabel} · Login: ${h.chargeprice_login_configured ? 'hinterlegt' : 'ohne Login'}`;
 
-      cardsConfig = await fetch('/api/cards').then(r => r.json());
+      cardsConfig = await api('/api/cards').then(r => r.json());
       renderCards();
 
-      const mt = await fetch('/api/my-tariffs').then(r => r.json());
+      const mt = await api('/api/my-tariffs').then(r => r.json());
       renderMyTariffs(mt, h.chargeprice_login_configured);
 
-      await loadHistory();
+      await refreshLists();
     }
 
     function renderMyTariffs(mt, loginConfigured) {
@@ -256,7 +290,7 @@
       btn.disabled = true;
       btn.textContent = 'Logge ein & lese „Meine Tarife“ aus…';
       try {
-        const res = await fetch('/api/my-tariffs/sync', { method: 'POST' });
+        const res = await api('/api/my-tariffs/sync', { method: 'POST' });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Fehler beim Auslesen');
         await init();
@@ -286,7 +320,7 @@
       document.querySelectorAll('#cardsList input[type="checkbox"]').forEach(cb => {
         cardsConfig.cards[Number(cb.dataset.idx)].enabled = cb.checked;
       });
-      await fetch('/api/cards', {
+      await api('/api/cards', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(cardsConfig)
@@ -300,7 +334,7 @@
       btn.textContent = 'Prüfe Ladestopps auf chargeprice.app…';
       try {
         const payload = JSON.parse(document.getElementById('jsonInput').value);
-        const res = await fetch('/api/analyze-route', {
+        const res = await api('/api/analyze-route', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
@@ -328,7 +362,7 @@
         fd.append('file', fileInput.files[0]);
         fd.append('start_soc', document.getElementById('gpxStartSoc').value);
         fd.append('target_soc', document.getElementById('gpxTargetSoc').value);
-        const res = await fetch('/api/analyze-gpx', { method: 'POST', body: fd });
+        const res = await api('/api/analyze-gpx', { method: 'POST', body: fd });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Fehler beim GPX-Upload');
         renderResult(data);
@@ -343,14 +377,15 @@
 
     function renderResult(data) {
       document.getElementById('resultSection').style.display = 'block';
-      document.getElementById('resFile').textContent = data.saved_json_file;
+      shownResult = data;
+      document.getElementById('resFile').textContent = data.route_name || data.route_id;
       const sum = data.summary;
       const totalTxt = sum.estimated_total_cost_eur != null ? `${sum.estimated_total_cost_eur.toFixed(2)} €` : '–';
       const single = sum.best_single_card_across_all_stops;
       document.getElementById('resSummary').innerHTML =
         `<strong>Stopps ausgewertet:</strong> ${sum.resolved_stops}/${sum.total_stops} · ` +
         `<strong>Geschätzte Gesamtkosten:</strong> ${totalTxt}` +
-        (single ? ` · <strong>Beste Einzelkarte über die Route:</strong> ${single.card_label} (${single.covered_stops}/${single.total_stops} Stopps)` : '');
+        (single ? ` · <strong>Beste Einzelkarte über die Route:</strong> ${esc(single.card_label)} (${single.covered_stops}/${single.total_stops} Stopps)` : '');
 
       const tbody = document.getElementById('resTableBody');
       tbody.innerHTML = '';
@@ -359,41 +394,159 @@
         const priceHtml = c
           ? `<span class="price-ok">${c.price_eur_per_kwh != null ? c.price_eur_per_kwh.toFixed(2) + ' €/kWh' : ''} ${c.total_price_eur != null ? '(' + c.total_price_eur.toFixed(2) + ' €)' : ''}</span>`
           : '–';
-        const cardHtml = c ? `${c.matched_card_label}<br><small style="color:var(--muted)">${c.tariff_name} (${c.provider_name})</small>` : 'Keine passende Karte';
-        const notesHtml = (s.notes || []).map(n => `<div class="note-warn">${n}</div>`).join('') + (s.error_message ? `<div class="note-warn">${s.error_message}</div>` : '');
+        const cardHtml = c ? `${esc(c.matched_card_label)}<br><small style="color:var(--muted)">${esc(c.tariff_name)} (${esc(c.provider_name)})</small>` : 'Keine passende Karte';
+        const notesHtml = (s.notes || []).map(n => `<div class="note-warn">${esc(n)}</div>`).join('') + (s.error_message ? `<div class="note-warn">${esc(s.error_message)}</div>` : '');
         const tr = document.createElement('tr');
         tr.innerHTML = `
           <td>${s.stop_index}</td>
           <td>
-            <strong>${s.station_name || s.input_name || 'Unbekannt'}</strong><br>
-            <small style="color:var(--muted)">${s.operator || ''} · ${s.address || ''}</small>
-            ${s.chargeprice_url ? `<br><a href="${s.chargeprice_url}" target="_blank">In Chargeprice öffnen ↗</a>` : ''}
+            <strong>${esc(s.station_name || s.input_name || 'Unbekannt')}</strong><br>
+            <small style="color:var(--muted)">${esc(s.operator || '')} · ${esc(s.address || '')}</small>
+            ${s.chargeprice_url ? `<br><a href="${esc(s.chargeprice_url)}" target="_blank">In Chargeprice öffnen ↗</a>` : ''}
           </td>
-          <td>${s.selected_connector || '–'}<br><small style="color:var(--muted)">${s.charge_summary || ''}</small></td>
+          <td>${esc(s.selected_connector || '–')}<br><small style="color:var(--muted)">${esc(s.charge_summary || '')}</small></td>
           <td>${cardHtml}</td>
           <td>${priceHtml}</td>
           <td>${notesHtml}</td>
         `;
         tbody.appendChild(tr);
       });
+      drawMap('resultMap', data.route_points || [],
+        data.stops.map(s => ({ lat: s.input_lat, lon: s.input_lon, name: s.station_name || s.input_name })));
       document.getElementById('rawJsonOut').textContent = JSON.stringify(data, null, 2);
     }
 
-    async function loadHistory() {
-      const data = await fetch('/api/results').then(r => r.json());
-      const box = document.getElementById('historyList');
-      if (!data.files.length) {
-        box.textContent = 'Noch keine gespeicherten JSON-Dateien vorhanden.';
+    async function loadJson(url) {
+      const res = await api(url);
+      if (!res.ok) throw new Error(res.status === 401 ? 'API-Token fehlt oder ist falsch.' : `Server-Fehler HTTP ${res.status}`);
+      return res.json();
+    }
+
+    function downloadShown(ev) {
+      ev.preventDefault();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(shownResult, null, 2)], { type: 'application/json' }));
+      a.download = `${shownResult.route_id}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    async function showResult(ev, filename) {
+      ev.preventDefault();
+      try {
+        renderResult(await loadJson('/api/results/' + encodeURIComponent(filename)));
+        document.getElementById('resultSection').scrollIntoView({ behavior: 'smooth' });
+      } catch (e) {
+        alert('Fehler: ' + e.message);
+      }
+    }
+
+    const fileName = path => (path || '').split('/').pop();
+    const routeLink = (filename, label) =>
+      `<a href="#" data-file="${esc(filename)}" onclick="showResult(event, this.dataset.file)">${esc(label)}</a>`;
+    const when = iso => iso ? new Date(iso).toLocaleString('de-DE') : '';
+
+    async function loadJobs() {
+      const { jobs } = await loadJson('/api/jobs');
+      const box = document.getElementById('jobsList');
+      if (!jobs.length) {
+        box.textContent = 'Seit dem letzten Serverstart ist keine Anfrage eingegangen.';
         return;
       }
-      box.innerHTML = data.files.map(f =>
+      box.innerHTML = jobs.map(j => {
+        const file = fileName(j.saved_json_file);
+        const state = {
+          queued: '⏳ wartet',
+          running: `🔄 läuft (${j.completed_stops}/${j.total_stops} Stopps)`,
+          completed: file ? '✅ fertig' : '✅ fertig (Einzelabfrage, nicht gespeichert)',
+          failed: `<span class="note-warn">❌ ${esc((j.error || 'fehlgeschlagen').split('\n')[0])}</span>`
+        }[j.status] || esc(j.status);
+        return `<div style="padding:0.3rem 0;border-bottom:1px solid var(--border);">
+          ${when(j.created_at)} — ${file ? routeLink(file, j.route_name) : esc(j.route_name)} — ${state}
+        </div>`;
+      }).join('');
+    }
+
+    async function loadHistory() {
+      const { files } = await loadJson('/api/results');
+      const box = document.getElementById('historyList');
+      if (!files.length) {
+        box.textContent = 'Noch keine gespeicherten Routen vorhanden.';
+        return;
+      }
+      box.innerHTML = files.map(f =>
         `<div style="padding:0.3rem 0;border-bottom:1px solid var(--border);">
-          <a href="/api/results/${encodeURIComponent(f.filename)}" target="_blank">${f.filename}</a>
-          — ${f.route_name || ''} (${f.total_stops || 0} Stopps${f.estimated_total_cost_eur != null ? ', ' + f.estimated_total_cost_eur.toFixed(2) + ' €' : ''})
+          ${when(f.created_at)} — ${routeLink(f.filename, f.route_name || f.filename)}
+          (${f.total_stops || 0} Stopps${f.estimated_total_cost_eur != null ? ', ' + f.estimated_total_cost_eur.toFixed(2) + ' €' : ''})
         </div>`
       ).join('');
     }
 
+    // Zeichnet Route und nummerierte Ladestopps auf OpenStreetMap-Kacheln (feste Ansicht, passend gezoomt)
+    function drawMap(id, points, stops) {
+      const el = document.getElementById(id);
+      const all = [...points, ...stops];
+      el.innerHTML = '';
+      el.style.display = all.length ? 'block' : 'none';
+      if (!all.length) return;
+      const w = el.clientWidth, h = el.clientHeight, pad = 30;
+      const unit = p => {
+        const sin = Math.sin(Math.max(-85, Math.min(85, p.lat)) * Math.PI / 180);
+        return [(p.lon + 180) / 360, 0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)];
+      };
+      let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+      for (const [x, y] of all.map(unit)) {
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      }
+      let z = 15;
+      while (z > 1 && ((x1 - x0) * 256 * 2 ** z > w - 2 * pad || (y1 - y0) * 256 * 2 ** z > h - 2 * pad)) z--;
+      const size = 256 * 2 ** z;
+      const left = (x0 + x1) / 2 * size - w / 2, top = (y0 + y1) / 2 * size - h / 2;
+      const px = p => { const [x, y] = unit(p); return [(x * size - left).toFixed(1), (y * size - top).toFixed(1)]; };
+      let html = '';
+      for (let tx = Math.floor(left / 256); tx * 256 < left + w; tx++) {
+        for (let ty = Math.floor(top / 256); ty * 256 < top + h; ty++) {
+          if (tx < 0 || ty < 0 || tx >= 2 ** z || ty >= 2 ** z) continue;
+          html += `<img alt="" src="https://tile.openstreetmap.org/${z}/${tx}/${ty}.png" style="left:${tx * 256 - left}px;top:${ty * 256 - top}px">`;
+        }
+      }
+      const pins = stops.map((s, i) => {
+        const [x, y] = px(s);
+        return `<g><title>${esc(s.name)}</title><circle cx="${x}" cy="${y}" r="11" fill="#15803d" stroke="#fff" stroke-width="2"/>` +
+          `<text x="${x}" y="${y}" dy="4" text-anchor="middle" font-size="12" font-weight="700" fill="#fff">${i + 1}</text></g>`;
+      }).join('');
+      el.innerHTML = html +
+        `<svg><polyline points="${points.map(p => px(p).join(',')).join(' ')}" fill="none" stroke="#2563eb" stroke-width="4" stroke-linejoin="round"/>${pins}</svg>` +
+        '<small>© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>-Mitwirkende</small>';
+    }
+
+    // Zeigt die gerade abgefragte App-Route im JSON-Feld und leert es, sobald die Abfrage beendet ist
+    let shownJobId = null;
+    async function loadCurrent() {
+      const { job_id, request } = await loadJson('/api/jobs/current');
+      if (job_id === shownJobId) return;
+      const input = document.getElementById('jsonInput');
+      const btn = document.getElementById('runJsonBtn');
+      if (job_id && !shownJobId && (input.value.trim() || btn.disabled)) return; // eigene Eingabe nicht überschreiben
+      shownJobId = job_id;
+      input.readOnly = btn.disabled = Boolean(job_id);
+      // Koordinatenpunkte einzeilig, damit lange Routen lesbar bleiben
+      input.value = request
+        ? JSON.stringify(request, null, 2).replace(/\{\s*"lat"[^{}]*\}/g, m => m.replace(/\s*\n\s*/g, ' '))
+        : '';
+      input.scrollTop = 0;
+      document.getElementById('jsonInfo').textContent = request ? `🔄 Wird gerade abgefragt: ${request.route_name}` : '';
+      drawMap('currentMap', request ? request.route_points : [], request ? request.charging_stops : []);
+    }
+
+    async function refreshLists() {
+      for (const [load, id] of [[loadCurrent, 'jsonInfo'], [loadJobs, 'jobsList'], [loadHistory, 'historyList']]) {
+        try { await load(); } catch (e) { document.getElementById(id).textContent = 'Fehler: ' + e.message; }
+      }
+    }
+
+    refreshLists();
+    setInterval(() => { if (!document.hidden) refreshLists(); }, 5000);
     init();
   </script>
 </body>
