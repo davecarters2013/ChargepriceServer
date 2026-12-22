@@ -637,37 +637,47 @@ class ChargepriceBrowserWorker:
 
         raise RuntimeError("Die Station wurde auf Chargeprice gefunden, ihre Preise ließen sich aber nicht öffnen.")
 
-    async def _set_soc_range(self, page: Page, start_soc: int, target_soc: int) -> None:
-        """Passt den SoC-Bereich (z. B. 20-80%) über die noUiSlider-Handles an, falls abweichend."""
-        req_start = max(5, min(90, round(start_soc / 5) * 5))
-        req_target = max(req_start + 5, min(100, round(target_soc / 5) * 5))
+    async def _set_soc_range(self, page: Page, start_soc: int, target_soc: int) -> bool:
+        """
+        Stellt den SoC-Bereich (z. B. 13-80%) über die noUiSlider-Handles prozentgenau ein.
+        Gibt False zurück, wenn sich der gewünschte Bereich nicht einstellen ließ.
+        """
+        req_start = max(5, min(90, start_soc))
+        req_target = max(req_start + 5, min(100, target_soc))
 
         range_loc = page.locator("#chargeSummaryBatteryRange").first
         if await range_loc.is_visible():
             txt = await range_loc.inner_text()
             m = re.search(r"(\d+)\s*-\s*(\d+)", txt)
             if m and int(m.group(1)) == req_start and int(m.group(2)) == req_target:
-                return
+                return True
 
-        edit_btn = page.locator("#batteryRangeEditButton .charge-summary-edit").first
-        if not await edit_btn.is_visible():
-            return
-        await edit_btn.click()
-        await page.wait_for_timeout(350)
+        lower = page.locator("#batteryRange .noUi-handle-lower").first
+        upper = page.locator("#batteryRange .noUi-handle-upper").first
+        # Nur aufklappen, wenn der Regler zu ist – ein weiterer Klick würde ihn wieder schließen
+        if not await lower.is_visible():
+            edit_btn = page.locator("#batteryRangeEditButton .charge-summary-edit").first
+            if not await edit_btn.is_visible():
+                return False
+            await edit_btn.click()
+            await page.wait_for_timeout(350)
 
-        for selector, desired in (
-            ("#batteryRange .noUi-handle-lower", req_start),
-            ("#batteryRange .noUi-handle-upper", req_target),
+        reached = {}
+        # Untere Grenze zweimal: Sie kann erst über die alte obere Grenze hinaus, wenn diese verschoben ist
+        for name, handle, desired in (
+            ("start", lower, req_start),
+            ("target", upper, req_target),
+            ("start", lower, req_start),
         ):
-            handle = page.locator(selector).first
             if not await handle.is_visible():
-                continue
+                return False
             await handle.focus()
-            for _ in range(22):
+            for _ in range(100):  # ein Tastendruck = 1 %
                 val_str = await handle.get_attribute("aria-valuenow")
                 if val_str is None:
                     break
                 cur = round(float(val_str))
+                reached[name] = cur
                 if cur == desired:
                     break
                 key = "ArrowRight" if cur < desired else "ArrowLeft"
@@ -675,6 +685,10 @@ class ChargepriceBrowserWorker:
                 await page.wait_for_timeout(40)
 
         await page.wait_for_timeout(900)
+        if reached != {"start": req_start, "target": req_target}:
+            logger.warning("Ladebereich %d-%d %% nicht einstellbar, erreicht: %s", req_start, req_target, reached)
+            return False
+        return True
 
     async def _list_and_pick_connectors(
         self,
@@ -856,7 +870,7 @@ class ChargepriceBrowserWorker:
 
                 try:
                     await self._open_station_for_stop(page, stop, min_power)
-                    await self._set_soc_range(page, start_soc, target_soc)
+                    soc_ok = await self._set_soc_range(page, start_soc, target_soc)
 
                     station_name = (
                         await page.locator("#sidebarHeader").first.inner_text()
@@ -928,6 +942,11 @@ class ChargepriceBrowserWorker:
                             break
 
                     notes: list[str] = []
+                    if not soc_ok:
+                        notes.append(
+                            f"Ladebereich {start_soc}–{target_soc} % ließ sich nicht einstellen – "
+                            "Preise gelten für den bei Chargeprice angezeigten Bereich."
+                        )
                     if not authenticated and settings.chargeprice_email and settings.chargeprice_password:
                         notes.append(
                             "Chargeprice-Login fehlgeschlagen – Preise ohne Login abgefragt, "
