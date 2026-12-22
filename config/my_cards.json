@@ -1,5 +1,6 @@
 {
-  "_beschreibung": "Feste Liste deiner vorhandenen Ladekarten. Nur Karten mit 'enabled: true' werden bei der Suche nach der günstigsten Karte berücksichtigt.",
+  "_beschreibung": "Standardmäßig liest der Server deine aktuellen Karten direkt aus deinem eingeloggten Chargeprice-Account unter 'Meine Tarife' (use_only_chargeprice_my_tariffs: true). Die Liste 'cards' dient als Fallback ohne Login sowie zur Zuordnung bekannter Karten-IDs.",
+  "use_only_chargeprice_my_tariffs": true,
   "always_include_adhoc": true,
   "include_chargeprice_wallet_section": true,
   "exclude_business_tariffs": true,

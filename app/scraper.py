@@ -1,20 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import unicodedata
+from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
 
-from app.cards import match_tariff_to_user_cards, tariff_sort_key
+from app.cards import (
+    is_adhoc_tariff_name,
+    is_my_tariffs_section,
+    match_tariff_to_user_cards,
+    resolve_card_identity,
+    tariff_sort_key,
+)
 from app.config import settings
 from app.models import (
     CardsConfig,
     ChargingStopInput,
     ExtractedTariff,
+    MyTariffEntry,
+    MyTariffsStatusResponse,
     StopAnalysisResult,
     VehicleSpec,
 )
@@ -62,10 +72,46 @@ class ChargepriceBrowserWorker:
         self._context: Optional[BrowserContext] = None
         self._page: Optional[Page] = None
         self._authenticated: bool = False
+        self._my_tariffs_status: Optional[MyTariffsStatusResponse] = None
 
     @property
     def is_authenticated(self) -> bool:
         return self._authenticated
+
+    def _my_tariffs_cache_path(self):
+        return settings.data_dir / "my_tariffs.json"
+
+    def get_cached_my_tariffs(self) -> MyTariffsStatusResponse:
+        if self._my_tariffs_status is not None:
+            return self._my_tariffs_status
+        cache_path = self._my_tariffs_cache_path()
+        if cache_path.exists():
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                self._my_tariffs_status = MyTariffsStatusResponse.model_validate(raw)
+                return self._my_tariffs_status
+            except Exception as exc:
+                logger.warning("Konnte my_tariffs.json nicht lesen: %s", exc)
+        return MyTariffsStatusResponse(authenticated=self._authenticated)
+
+    def _save_my_tariffs_cache(self, tariffs: list[MyTariffEntry], authenticated: bool) -> MyTariffsStatusResponse:
+        status_obj = MyTariffsStatusResponse(
+            authenticated=authenticated,
+            synced_at=datetime.now(timezone.utc).isoformat(),
+            count=len(tariffs),
+            tariffs=tariffs,
+        )
+        self._my_tariffs_status = status_obj
+        try:
+            cache_path = self._my_tariffs_cache_path()
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps(status_obj.model_dump(), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Konnte my_tariffs.json nicht speichern: %s", exc)
+        return status_obj
 
     async def start(self) -> None:
         if self._context is not None:
@@ -203,7 +249,125 @@ class ChargepriceBrowserWorker:
 
         await page.wait_for_timeout(2500)
         await self._dismiss_modals(page)
-        return await self._check_auth_state(page)
+        logged_in = await self._check_auth_state(page)
+        if logged_in:
+            # Nach frischem Login einmal neu laden, damit Chargeprice 'Meine Tarife' aus dem Account lädt
+            await page.goto(CHARGEPRICE_MAP_URL, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1800)
+            await self._dismiss_modals(page)
+        return logged_in
+
+    async def _read_my_tariffs_from_page(
+        self,
+        page: Page,
+        cards_config: CardsConfig,
+    ) -> list[MyTariffEntry]:
+        """
+        Öffnet auf www.chargeprice.app/map den Punkt 'Meine Tarife' (#settingsContent .vehicle-card:has(i.fa-wallet))
+        und liest alle aktuell hinterlegten Ladekarten (Zeilen mit rotem 'Entfernen'-Button in #charge-card-list) aus.
+        """
+        try:
+            await self._ensure_explore_panel(page)
+            wallet_card = page.locator("#settingsContent .vehicle-card:has(i.fa-wallet)").first
+            if await wallet_card.count() > 0 and await wallet_card.is_visible():
+                await wallet_card.click()
+            else:
+                clicked_wallet = await page.evaluate(
+                    """() => {
+                        const cards = Array.from(document.querySelectorAll('#settingsContent .vehicle-card'));
+                        const target = cards.find(el => /(meine tarife|my tariffs|mes tarifs|mijn tarieven)/i.test(el.innerText || ''));
+                        if (target) { target.click(); return true; }
+                        return false;
+                    }"""
+                )
+                if not clicked_wallet:
+                    logger.warning("Konnte 'Meine Tarife'-Karte in #settingsContent nicht finden.")
+                    return self.get_cached_my_tariffs().tariffs
+
+            try:
+                await page.locator("#manageMyTariffsContent #charge-card-list .price-row").first.wait_for(
+                    state="visible", timeout=10000
+                )
+            except Exception:
+                logger.debug("Warten auf #charge-card-list abgelaufen – lese vorhandenen Zustand.")
+            await page.wait_for_timeout(600)
+
+            filter_input = page.locator("#manageMyTariffsContent input").first
+            if await filter_input.count() > 0 and await filter_input.is_visible():
+                cur_filter = await filter_input.input_value()
+                if cur_filter:
+                    await filter_input.fill("")
+                    await page.wait_for_timeout(300)
+
+            raw_selected = await page.evaluate(
+                """() => {
+                    const rows = Array.from(document.querySelectorAll('#manageMyTariffsContent #charge-card-list .price-row'));
+                    const selected = [];
+                    for (const row of rows) {
+                        const removeBtn = row.querySelector('.tariff-flex-left button.w3-red');
+                        if (!removeBtn) continue;
+                        const nameEl = row.querySelector('.tariff-flex-right > span');
+                        const providerEl = row.querySelector('.tariff-flex-right > label.w3-margin-top');
+                        const custEl = row.querySelector('.tariff-flex-right > label.w3-block');
+                        const tariffName = nameEl ? (nameEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                        const providerName = providerEl ? (providerEl.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                        if (!tariffName && !providerName) continue;
+                        selected.push({
+                            tariffName: tariffName || providerName,
+                            providerName,
+                            customerOnly: Boolean(custEl)
+                        });
+                    }
+                    return selected;
+                }"""
+            )
+
+            close_btn = page.locator('#sidebar button[title="close Sidebar"]').first
+            if await close_btn.count() > 0 and await close_btn.is_visible():
+                await close_btn.click()
+                await page.wait_for_timeout(300)
+
+            entries: list[MyTariffEntry] = []
+            seen_keys: set[tuple[str, str]] = set()
+            for item in raw_selected:
+                t_name = item.get("tariffName") or ""
+                p_name = item.get("providerName") or ""
+                cid, clabel = resolve_card_identity(p_name, t_name, cards_config.cards)
+                dedup_key = (cid, clabel.lower())
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+                entries.append(
+                    MyTariffEntry(
+                        id=cid,
+                        label=clabel,
+                        tariff_name=t_name,
+                        provider_name=p_name,
+                        customer_only=bool(item.get("customerOnly")),
+                    )
+                )
+
+            self._save_my_tariffs_cache(entries, authenticated=self._authenticated)
+            logger.info(
+                "Chargeprice 'Meine Tarife' ausgelesen (%d Karten): %s",
+                len(entries),
+                ", ".join(e.label for e in entries) or "(keine)",
+            )
+            return entries
+        except Exception as exc:
+            logger.warning("Fehler beim Auslesen von 'Meine Tarife': %s", exc)
+            return self.get_cached_my_tariffs().tariffs
+
+    async def sync_my_tariffs(self, cards_config: CardsConfig) -> MyTariffsStatusResponse:
+        """Loggt sich auf Chargeprice ein und liest live die Liste unter 'Meine Tarife' aus."""
+        async with self._lock:
+            page = await self._get_page()
+            await page.goto(CHARGEPRICE_MAP_URL, wait_until="domcontentloaded")
+            await page.wait_for_timeout(1800)
+            await self._dismiss_modals(page)
+            authenticated = await self._ensure_login(page)
+            tariffs = await self._read_my_tariffs_from_page(page, cards_config)
+            return self._save_my_tariffs_cache(tariffs, authenticated=authenticated)
 
     async def _ensure_vehicle(self, page: Page, vehicle: VehicleSpec) -> None:
         """Wählt das gewünschte Fahrzeug (z. B. Skoda Enyaq 85) aus, falls noch nicht aktiv."""
@@ -610,7 +774,7 @@ class ChargepriceBrowserWorker:
         cards_config: CardsConfig,
         only_card_ids: Optional[list[str]] = None,
         progress_callback=None,
-    ) -> tuple[list[StopAnalysisResult], bool]:
+    ) -> tuple[list[StopAnalysisResult], bool, list[MyTariffEntry]]:
         async with self._lock:
             page = await self._get_page()
             await page.goto(CHARGEPRICE_MAP_URL, wait_until="domcontentloaded")
@@ -618,6 +782,10 @@ class ChargepriceBrowserWorker:
             await self._dismiss_modals(page)
 
             authenticated = await self._ensure_login(page)
+            my_tariffs = await self._read_my_tariffs_from_page(page, cards_config)
+            strict_my_tariffs = bool(
+                cards_config.use_only_chargeprice_my_tariffs and (authenticated or len(my_tariffs) > 0)
+            )
             await self._ensure_vehicle(page, vehicle)
 
             results: list[StopAnalysisResult] = []
@@ -675,9 +843,36 @@ class ChargepriceBrowserWorker:
                                 selected_connector_text = (await pill.inner_text()).replace("\n", " ").strip()
 
                         vis, l_cnt, l_min = await self._extract_tariffs_from_dom(page)
+                        # Falls in der Sektion 'Meine Tarife' an dieser Säule Karten stehen, die in #charge-card-list
+                        # noch ohne Provider-Namen waren (z. B. Highlighted Row), ergänze my_tariffs laufend.
+                        existing_ids = {e.id for e in my_tariffs}
+                        cache_dirty = False
+                        for t in vis:
+                            if is_my_tariffs_section(t.section) and not is_adhoc_tariff_name(t.tariff_name):
+                                cid, clabel = resolve_card_identity(t.provider_name, t.tariff_name, cards_config.cards)
+                                if cid not in existing_ids:
+                                    my_tariffs.append(
+                                        MyTariffEntry(
+                                            id=cid,
+                                            label=clabel,
+                                            tariff_name=t.tariff_name,
+                                            provider_name=t.provider_name,
+                                        )
+                                    )
+                                    existing_ids.add(cid)
+                                    cache_dirty = True
+                        if cache_dirty:
+                            self._save_my_tariffs_cache(my_tariffs, authenticated=authenticated)
+
                         matched_here: list[ExtractedTariff] = []
                         for t in vis:
-                            m = match_tariff_to_user_cards(t, cards_config, only_card_ids)
+                            m = match_tariff_to_user_cards(
+                                t,
+                                cards_config,
+                                only_card_ids=only_card_ids,
+                                my_tariffs=my_tariffs,
+                                strict_my_tariffs=strict_my_tariffs,
+                            )
                             if m is not None:
                                 t.matched_card_id, t.matched_card_label = m
                                 matched_here.append(t)
@@ -695,6 +890,10 @@ class ChargepriceBrowserWorker:
                             break
 
                     notes: list[str] = []
+                    if strict_my_tariffs and not my_tariffs:
+                        notes.append(
+                            "In deinem Chargeprice-Account sind unter 'Meine Tarife' aktuell noch keine Karten hinterlegt (es wurde nur Ad-hoc geprüft)."
+                        )
                     if locked_count > 0:
                         notes.append(
                             f"{locked_count} weitere Tarife sind in der kostenlosen Chargeprice-Webansicht "
@@ -706,7 +905,9 @@ class ChargepriceBrowserWorker:
                         )
                     if not matching_cards and visible_tariffs:
                         notes.append(
-                            "Keine deiner aktivierten Karten aus my_cards.json unter den ungesperrten Tarifen gefunden."
+                            "Keine deiner unter 'Meine Tarife' hinterlegten Karten ist an dieser Station verfügbar."
+                            if strict_my_tariffs
+                            else "Keine deiner aktivierten Karten aus my_cards.json unter den ungesperrten Tarifen gefunden."
                         )
 
                     results.append(
@@ -755,7 +956,7 @@ class ChargepriceBrowserWorker:
                     except Exception:
                         pass
 
-            return results, authenticated
+            return results, authenticated, my_tariffs
 
 
 browser_worker = ChargepriceBrowserWorker()

@@ -159,9 +159,33 @@
       </div>
       <button id="runGpxBtn" onclick="submitGpx()">GPX auswerten & JSON speichern</button>
 
-      <h2 style="margin-top:1.4rem;">Meine festen Ladekarten (my_cards.json)</h2>
-      <div id="cardsList" class="cards-grid"></div>
-      <button onclick="saveCards()">Kartenauswahl speichern</button>
+      <h2 style="margin-top:1.4rem;">Meine Tarife (aus deinem Chargeprice-Account)</h2>
+      <p style="font-size:0.83rem;color:var(--muted);margin:0.2rem 0 0.6rem;">
+        Liest automatisch alle Ladekarten aus, die du auf <strong>chargeprice.app</strong> unter <em>„Meine Tarife“</em> hinterlegt hast (wird auch bei jeder Routenabfrage aktualisiert).
+      </p>
+      <div id="myTariffsBox" style="background:#0b1120;border:1px solid var(--border);border-radius:0.5rem;padding:0.65rem;font-size:0.86rem;">
+        Lade…
+      </div>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+        <button id="syncMyTariffsBtn" onclick="syncMyTariffs()">🔄 „Meine Tarife“ jetzt von Chargeprice auslesen</button>
+      </div>
+
+      <div style="margin-top:0.85rem;font-size:0.85rem;display:flex;flex-direction:column;gap:0.35rem;">
+        <label style="display:flex;align-items:center;gap:0.5rem;">
+          <input type="checkbox" id="useOnlyMyTariffsCb" onchange="saveCards()" />
+          <span>Ausschließlich „Meine Tarife“ aus Chargeprice verwenden (empfohlen)</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:0.5rem;">
+          <input type="checkbox" id="alwaysIncludeAdhocCb" onchange="saveCards()" />
+          <span>Ad-hoc / Direktzahlung an der Säule immer mitprüfen</span>
+        </label>
+      </div>
+
+      <details style="margin-top:0.9rem;">
+        <summary style="cursor:pointer;font-size:0.84rem;color:var(--muted);">Manuelle Fallback-Liste (my_cards.json – nur falls nicht eingeloggt)</summary>
+        <div id="cardsList" class="cards-grid" style="margin-top:0.5rem;"></div>
+        <button onclick="saveCards()">Fallback-Karten speichern</button>
+      </details>
     </section>
 
     <section class="card full" id="resultSection" style="display:none;">
@@ -198,14 +222,55 @@
     async function init() {
       const h = await fetch('/api/health').then(r => r.json());
       const badge = document.getElementById('healthBadge');
-      badge.textContent = `${h.default_vehicle.brand} ${h.default_vehicle.model} · ${h.enabled_cards_count} Karten aktiv · Login: ${h.chargeprice_login_configured ? 'konfiguriert' : 'ohne Login (Ad-hoc/Promoted)'}`;
+      const srcLabel = h.card_source === 'chargeprice_my_tariffs'
+        ? `Meine Tarife (${h.my_tariffs_count} gelesen)`
+        : `${h.enabled_cards_count} Fallback-Karten`;
+      badge.textContent = `${h.default_vehicle.brand} ${h.default_vehicle.model} · ${srcLabel} · Login: ${h.chargeprice_login_configured ? 'hinterlegt' : 'ohne Login'}`;
 
       cardsConfig = await fetch('/api/cards').then(r => r.json());
       renderCards();
+
+      const mt = await fetch('/api/my-tariffs').then(r => r.json());
+      renderMyTariffs(mt, h.chargeprice_login_configured);
+
       await loadHistory();
     }
 
+    function renderMyTariffs(mt, loginConfigured) {
+      const box = document.getElementById('myTariffsBox');
+      if (!mt.tariffs || mt.tariffs.length === 0) {
+        box.innerHTML = loginConfigured
+          ? '<span style="color:var(--amber);">Noch nicht ausgelesen – klicke unten auf „Meine Tarife jetzt von Chargeprice auslesen“ (oder starte eine Routenprüfung).</span>'
+          : '<span style="color:var(--amber);">Bitte zuerst CHARGEPRICE_EMAIL und CHARGEPRICE_PASSWORD in /opt/chargeprice/.env eintragen und chargeprice neu starten.</span>';
+        return;
+      }
+      const syncedTxt = mt.synced_at ? `<div style="font-size:0.76rem;color:var(--muted);margin-bottom:0.45rem;">Zuletzt ausgelesen: ${new Date(mt.synced_at).toLocaleString('de-DE')} (${mt.count} Karten)</div>` : '';
+      const chips = mt.tariffs.map(t =>
+        `<span style="display:inline-block;background:#1e293b;border:1px solid var(--accent);border-radius:999px;padding:0.2rem 0.65rem;margin:0.18rem;">✓ ${t.label}</span>`
+      ).join('');
+      box.innerHTML = syncedTxt + chips;
+    }
+
+    async function syncMyTariffs() {
+      const btn = document.getElementById('syncMyTariffsBtn');
+      btn.disabled = true;
+      btn.textContent = 'Logge ein & lese „Meine Tarife“ aus…';
+      try {
+        const res = await fetch('/api/my-tariffs/sync', { method: 'POST' });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || 'Fehler beim Auslesen');
+        await init();
+      } catch (e) {
+        alert('Fehler: ' + e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '🔄 „Meine Tarife“ jetzt von Chargeprice auslesen';
+      }
+    }
+
     function renderCards() {
+      document.getElementById('useOnlyMyTariffsCb').checked = cardsConfig.use_only_chargeprice_my_tariffs !== false;
+      document.getElementById('alwaysIncludeAdhocCb').checked = cardsConfig.always_include_adhoc !== false;
       const box = document.getElementById('cardsList');
       box.innerHTML = '';
       cardsConfig.cards.forEach((c, i) => {
@@ -216,6 +281,8 @@
     }
 
     async function saveCards() {
+      cardsConfig.use_only_chargeprice_my_tariffs = document.getElementById('useOnlyMyTariffsCb').checked;
+      cardsConfig.always_include_adhoc = document.getElementById('alwaysIncludeAdhocCb').checked;
       document.querySelectorAll('#cardsList input[type="checkbox"]').forEach(cb => {
         cardsConfig.cards[Number(cb.dataset.idx)].enabled = cb.checked;
       });
@@ -241,7 +308,7 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Fehler bei der Abfrage');
         renderResult(data);
-        await loadHistory();
+        await init();
       } catch (e) {
         alert('Fehler: ' + e.message);
       } finally {
@@ -265,7 +332,7 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || 'Fehler beim GPX-Upload');
         renderResult(data);
-        await loadHistory();
+        await init();
       } catch (e) {
         alert('Fehler: ' + e.message);
       } finally {

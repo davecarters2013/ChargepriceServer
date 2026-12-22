@@ -21,6 +21,7 @@ from app.models import (
     AnalyzeRouteRequest,
     CardsConfig,
     JobStatusResponse,
+    MyTariffsStatusResponse,
     RouteAnalysisResponse,
     RouteSummary,
     StopAnalysisResult,
@@ -171,19 +172,26 @@ async def _execute_route_analysis(
         model=settings.default_vehicle_model,
         variant=settings.default_vehicle_variant,
     )
-    active_ids = (
-        req.only_card_ids
-        if req.only_card_ids is not None
-        else [c.id for c in cards_cfg.cards if c.enabled]
-    )
 
-    stop_results, authenticated = await browser_worker.analyze_stops(
+    stop_results, authenticated, my_tariffs = await browser_worker.analyze_stops(
         stops=req.charging_stops,
         vehicle=vehicle,
         cards_config=cards_cfg,
         only_card_ids=req.only_card_ids,
         progress_callback=progress_callback,
     )
+
+    using_my_tariffs = bool(
+        cards_cfg.use_only_chargeprice_my_tariffs and (authenticated or len(my_tariffs) > 0)
+    )
+    if req.only_card_ids is not None:
+        active_ids = req.only_card_ids
+    elif using_my_tariffs:
+        active_ids = [t.id for t in my_tariffs]
+        if cards_cfg.always_include_adhoc and "ad_hoc" not in active_ids:
+            active_ids.append("ad_hoc")
+    else:
+        active_ids = [c.id for c in cards_cfg.cards if c.enabled]
 
     now = datetime.now(timezone.utc)
     ts_str = now.strftime("%Y%m%d_%H%M%S")
@@ -197,6 +205,8 @@ async def _execute_route_analysis(
         saved_json_file=str(settings.data_dir / rel_file),
         vehicle=vehicle,
         chargeprice_authenticated=authenticated,
+        card_source="chargeprice_my_tariffs" if using_my_tariffs else "my_cards_json",
+        my_tariffs=my_tariffs,
         active_card_ids=active_ids,
         route_points_count=len(req.route_points),
         route_points=req.route_points,
@@ -242,10 +252,10 @@ app = FastAPI(
     title="Chargeprice Route & Ladestopp Server",
     description=(
         "REST-API für externe Apps (z. B. Android / E-Nav): Nimmt eine GPS-Route inkl. Ladestopps "
-        "synchron oder asynchron entgegen, prüft jeden Stopp auf www.chargeprice.app gegen deine "
-        "feste Ladekarten-Liste und speichert die günstigste Karte in einer JSON-Datei."
+        "synchron oder asynchron entgegen, liest deine unter 'Meine Tarife' auf www.chargeprice.app "
+        "hinterlegten Ladekarten aus und speichert die günstigste Karte je Stopp in einer JSON-Datei."
     ),
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -267,12 +277,24 @@ async def index_page() -> HTMLResponse:
 @app.get("/api/health")
 async def health() -> dict:
     cards_cfg = load_cards_config(settings.cards_config_path)
-    enabled_cards = [c.id for c in cards_cfg.cards if c.enabled]
+    cached_mt = browser_worker.get_cached_my_tariffs()
+    login_configured = bool(settings.chargeprice_email and settings.chargeprice_password)
+    using_my_tariffs = bool(
+        cards_cfg.use_only_chargeprice_my_tariffs and (cached_mt.count > 0 or login_configured)
+    )
+    if cards_cfg.use_only_chargeprice_my_tariffs and cached_mt.count > 0:
+        enabled_cards = [t.id for t in cached_mt.tariffs]
+    else:
+        enabled_cards = [c.id for c in cards_cfg.cards if c.enabled]
     return {
         "status": "ok",
         "api_token_required": bool(settings.api_token),
-        "chargeprice_login_configured": bool(settings.chargeprice_email and settings.chargeprice_password),
-        "chargeprice_authenticated": browser_worker.is_authenticated,
+        "chargeprice_login_configured": login_configured,
+        "chargeprice_authenticated": browser_worker.is_authenticated or cached_mt.authenticated,
+        "card_source": "chargeprice_my_tariffs" if using_my_tariffs else "my_cards_json",
+        "my_tariffs_count": cached_mt.count,
+        "my_tariffs_synced_at": cached_mt.synced_at,
+        "my_tariffs": [t.label for t in cached_mt.tariffs],
         "default_vehicle": {
             "brand": settings.default_vehicle_brand,
             "model": settings.default_vehicle_model,
@@ -282,6 +304,19 @@ async def health() -> dict:
         "enabled_card_ids": enabled_cards,
         "data_dir": str(settings.data_dir),
     }
+
+
+@app.get("/api/my-tariffs", response_model=MyTariffsStatusResponse, dependencies=[Depends(verify_api_token)])
+async def get_my_tariffs() -> MyTariffsStatusResponse:
+    """Gibt die zuletzt aus Chargeprice ('Meine Tarife') ausgelesenen Karten zurück."""
+    return browser_worker.get_cached_my_tariffs()
+
+
+@app.post("/api/my-tariffs/sync", response_model=MyTariffsStatusResponse, dependencies=[Depends(verify_api_token)])
+async def sync_my_tariffs() -> MyTariffsStatusResponse:
+    """Loggt sich auf Chargeprice ein und liest live die aktuellen Karten unter 'Meine Tarife' aus."""
+    cards_cfg = load_cards_config(settings.cards_config_path)
+    return await browser_worker.sync_my_tariffs(cards_cfg)
 
 
 @app.get("/api/cards", response_model=CardsConfig, dependencies=[Depends(verify_api_token)])

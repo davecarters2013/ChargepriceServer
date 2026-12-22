@@ -86,9 +86,69 @@ def test_health_and_cards_api():
     assert r_cards.status_code == 200
     assert len(r_cards.json()["cards"]) >= 10
 
+    r_mt = client.get("/api/my-tariffs")
+    assert r_mt.status_code == 200
+    assert "tariffs" in r_mt.json()
+
     r_ui = client.get("/")
     assert r_ui.status_code == 200
-    assert "Chargeprice Route" in r_ui.text
+    assert "Meine Tarife" in r_ui.text
+
+
+def test_strict_my_tariffs_matching():
+    from app.cards import format_card_label, resolve_card_identity
+    from app.models import MyTariffEntry
+
+    cfg = load_cards_config(BASE_DIR / "config" / "my_cards.json")
+
+    # Keine doppelten Namen wie "EWE Go – EWE Go"
+    assert format_card_label("EWE Go", "EWE Go") == "EWE Go"
+    assert format_card_label("EnBW", "mobility+ Ladetarif M") == "EnBW – mobility+ Ladetarif M"
+
+    # Ausgelesene 'Meine Tarife' (z. B. nur EWE Go + Stadtwerke Spezial)
+    cid_ewe, lbl_ewe = resolve_card_identity("EWE Go", "EWE Go", cfg.cards)
+    assert cid_ewe == "ewe_go"
+    my_tariffs = [
+        MyTariffEntry(id=cid_ewe, label=lbl_ewe, tariff_name="EWE Go", provider_name="EWE Go"),
+        MyTariffEntry(
+            id="cp_stadtwerke_spezial",
+            label="Stadtwerke – Spezial",
+            tariff_name="Spezial",
+            provider_name="Stadtwerke",
+        ),
+    ]
+
+    # 1. Karte in Sektion 'Meine Tarife' -> Treffer (auch wenn nicht in my_cards.json aktiviert!)
+    t_sw = ExtractedTariff(
+        tariff_name="Spezial",
+        provider_name="Stadtwerke",
+        section="Meine Tarife",
+        price_eur_per_kwh=0.45,
+        total_price_eur=22.50,
+    )
+    m_sw = match_tariff_to_user_cards(t_sw, cfg, my_tariffs=my_tariffs, strict_my_tariffs=True)
+    assert m_sw == ("cp_stadtwerke_spezial", "Stadtwerke – Spezial")
+
+    # 2. Karte aus 'Weitere Tarife' (z. B. MAINGAU, obwohl in my_cards.json enabled=True) -> WIRD IGNORIERT!
+    t_other = ExtractedTariff(
+        tariff_name="MAINGAU Autostrom",
+        provider_name="MAINGAU Energie",
+        section="Weitere Tarife",
+        price_eur_per_kwh=0.49,
+        total_price_eur=24.50,
+    )
+    assert match_tariff_to_user_cards(t_other, cfg, my_tariffs=my_tariffs, strict_my_tariffs=True) is None
+
+    # 3. Ad-hoc wird weiterhin mitgeprüft, solange always_include_adhoc=True
+    t_adhoc = ExtractedTariff(
+        tariff_name="Ad-hoc",
+        provider_name="IONITY",
+        section="Meine Tarife",
+        price_eur_per_kwh=0.69,
+    )
+    m_adhoc = match_tariff_to_user_cards(t_adhoc, cfg, my_tariffs=my_tariffs, strict_my_tariffs=True)
+    assert m_adhoc is not None
+    assert m_adhoc[0] == "ad_hoc"
 
 
 def test_bearer_auth_and_cors():
@@ -101,6 +161,7 @@ def test_bearer_auth_and_cors():
 
         # Ohne Token -> 401
         assert client.get("/api/cards").status_code == 401
+        assert client.get("/api/my-tariffs").status_code == 401
         # Mit Authorization: Bearer -> 200
         r_bearer = client.get(
             "/api/cards",
@@ -117,6 +178,7 @@ def test_bearer_auth_and_cors():
 if __name__ == "__main__":
     test_gpx_parser()
     test_card_matching_rules()
+    test_strict_my_tariffs_matching()
     test_health_and_cards_api()
     test_bearer_auth_and_cors()
     print("ALL_UNIT_TESTS_PASSED")

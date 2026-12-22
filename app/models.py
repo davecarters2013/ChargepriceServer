@@ -59,7 +59,23 @@ class CardRule(BaseModel):
     max_monthly_fee_eur: Optional[float] = None
 
 
+class MyTariffEntry(BaseModel):
+    id: str
+    label: str
+    tariff_name: str
+    provider_name: str = ""
+    customer_only: bool = False
+
+
+class MyTariffsStatusResponse(BaseModel):
+    authenticated: bool = False
+    synced_at: Optional[str] = None
+    count: int = 0
+    tariffs: list[MyTariffEntry] = Field(default_factory=list)
+
+
 class CardsConfig(BaseModel):
+    use_only_chargeprice_my_tariffs: bool = True
     always_include_adhoc: bool = True
     include_chargeprice_wallet_section: bool = True
     exclude_business_tariffs: bool = True
@@ -126,6 +142,8 @@ class RouteAnalysisResponse(BaseModel):
     saved_json_file: str
     vehicle: VehicleSpec
     chargeprice_authenticated: bool
+    card_source: str = "chargeprice_my_tariffs"
+    my_tariffs: list[MyTariffEntry] = Field(default_factory=list)
     active_card_ids: list[str]
     route_points_count: int
     route_points: list[GpsPoint] = Field(default_factory=list)

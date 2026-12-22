@@ -1,10 +1,92 @@
 from __future__ import annotations
 
 import json
+import re
+import unicodedata
 from pathlib import Path
 from typing import Optional
 
-from app.models import CardRule, CardsConfig, ExtractedTariff
+from app.models import CardRule, CardsConfig, ExtractedTariff, MyTariffEntry
+
+MY_TARIFFS_SECTIONS = {
+    "MEINE TARIFE",
+    "MY TARIFFS",
+    "WALLET",
+    "MES TARIFS",
+    "MIJN TARIEVEN",
+}
+
+ADHOC_NAMES = {"ad-hoc", "adhoc", "direct payment", "direktzahlung"}
+
+
+def _norm_token(value: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", value or "")
+    ascii_only = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", ascii_only).strip().lower()
+
+
+def _slugify_card_id(value: str) -> str:
+    norm = _norm_token(value)
+    slug = re.sub(r"[^a-z0-9]+", "_", norm).strip("_")
+    return f"cp_{slug[:48]}" if slug else "cp_tariff"
+
+
+def is_my_tariffs_section(section: str) -> bool:
+    return (section or "").strip().upper() in MY_TARIFFS_SECTIONS
+
+
+def is_adhoc_tariff_name(tariff_name: str) -> bool:
+    return (tariff_name or "").strip().lower() in ADHOC_NAMES
+
+
+def format_card_label(provider_name: str, tariff_name: str) -> str:
+    p = (provider_name or "").strip()
+    t = (tariff_name or "").strip()
+    if is_adhoc_tariff_name(t):
+        return f"Ad-hoc ({p})" if p else "Ad-hoc / Direktzahlung"
+    if not p:
+        return t or "Unbekannter Tarif"
+    if not t:
+        return p
+    p_norm = _norm_token(p)
+    t_norm = _norm_token(t)
+    if p_norm == t_norm or p_norm in t_norm:
+        return t
+    if t_norm in p_norm:
+        return p
+    return f"{p} – {t}"
+
+
+def resolve_card_identity(
+    provider_name: str,
+    tariff_name: str,
+    fallback_rules: Optional[list[CardRule]] = None,
+) -> tuple[str, str]:
+    """
+    Erzeugt eine eindeutige (card_id, card_label) für einen Tarif aus Chargeprice 'Meine Tarife'.
+    Nutzt nach Möglichkeit bekannte kanonische IDs (kompatibel mit E-Nav ChargingTariff.id),
+    behält aber die exakte Tarifbezeichnung aus Chargeprice bei.
+    """
+    t_name = (tariff_name or "").strip()
+    p_name = (provider_name or "").strip()
+    if is_adhoc_tariff_name(t_name):
+        return ("ad_hoc", "Ad-hoc / Direktzahlung")
+
+    label = format_card_label(p_name, t_name)
+    combined = f"{p_name} {t_name}".strip().lower()
+
+    if fallback_rules:
+        for rule in fallback_rules:
+            if rule.id == "ad_hoc":
+                continue
+            if rule.exclude_keywords and any(kw.lower() in combined for kw in rule.exclude_keywords):
+                continue
+            provider_ok = (not rule.match_provider) or any(pat.lower() in combined for pat in rule.match_provider)
+            tariff_ok = (not rule.match_tariff) or any(pat.lower() in combined for pat in rule.match_tariff)
+            if provider_ok and tariff_ok and (rule.match_provider or rule.match_tariff):
+                return (rule.id, label)
+
+    return (_slugify_card_id(label), label)
 
 
 def load_cards_config(path: Path) -> CardsConfig:
@@ -27,32 +109,88 @@ def save_cards_config(path: Path, config: CardsConfig) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "_beschreibung": (
-            "Feste Liste deiner vorhandenen Ladekarten. Nur Karten mit 'enabled: true' "
-            "werden bei der Suche nach der günstigsten Karte berücksichtigt."
+            "Standardmäßig liest der Server deine aktuellen Karten direkt aus deinem eingeloggten "
+            "Chargeprice-Account unter 'Meine Tarife' (use_only_chargeprice_my_tariffs: true). "
+            "Die Liste 'cards' dient als Fallback ohne Login sowie zur Zuordnung bekannter Karten-IDs."
         ),
         **config.model_dump(),
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def _match_against_my_tariffs_list(
+    tariff: ExtractedTariff,
+    my_tariffs: list[MyTariffEntry],
+) -> Optional[tuple[str, str]]:
+    t_norm = _norm_token(tariff.tariff_name)
+    p_norm = _norm_token(tariff.provider_name)
+    for entry in my_tariffs:
+        et_norm = _norm_token(entry.tariff_name)
+        ep_norm = _norm_token(entry.provider_name)
+        if not et_norm:
+            continue
+        # Exakter Tarifname (+ Provider kompatibel, falls in beiden angegeben)
+        if t_norm == et_norm:
+            if not ep_norm or not p_norm or ep_norm in p_norm or p_norm in ep_norm:
+                return (entry.id, format_card_label(tariff.provider_name or entry.provider_name, entry.tariff_name))
+        # Falls in #charge-card-list nur der kombinierte Name stand (z. B. Highlighted Row ohne separates Provider-Label)
+        if not ep_norm and p_norm and et_norm == _norm_token(f"{tariff.provider_name} {tariff.tariff_name}"):
+            return (entry.id, entry.label)
+    return None
+
+
 def match_tariff_to_user_cards(
     tariff: ExtractedTariff,
     config: CardsConfig,
     only_card_ids: Optional[list[str]] = None,
+    my_tariffs: Optional[list[MyTariffEntry]] = None,
+    strict_my_tariffs: bool = False,
 ) -> Optional[tuple[str, str]]:
     """
-    Prüft, ob ein auf Chargeprice gefundener Tarif zu einer der eigenen Ladekarten passt.
-    Gibt (card_id, card_label) zurück oder None.
+    Prüft, ob ein auf Chargeprice gefundener Tarif zu den eigenen Ladekarten gehört.
+    - Wenn `strict_my_tariffs=True` (Standard bei eingeloggtem Chargeprice-Account):
+      werden AUSSCHLIESSLICH die aktuellen Karten aus 'Meine Tarife' auf Chargeprice
+      (Sektion 'Meine Tarife' bzw. ausgelesene `my_tariffs`-Liste) + optional Ad-hoc berücksichtigt.
+    - Andernfalls Fallback über `config.cards` (my_cards.json).
     """
     t_name = (tariff.tariff_name or "").strip().lower()
     p_name = (tariff.provider_name or "").strip().lower()
     combined = f"{p_name} {t_name}".strip()
     tags_text = " ".join(tariff.tags).lower()
+    allowed_ids = set(only_card_ids) if only_card_ids else None
 
-    if config.exclude_business_tariffs and ("(business)" in combined or "business" in t_name):
+    if strict_my_tariffs:
+        # 1. Ad-hoc / Direktzahlung an der Säule
+        if is_adhoc_tariff_name(t_name):
+            adhoc_in_list = any(is_adhoc_tariff_name(e.tariff_name) for e in (my_tariffs or []))
+            if (config.always_include_adhoc or adhoc_in_list) and (allowed_ids is None or "ad_hoc" in allowed_ids):
+                return ("ad_hoc", format_card_label(tariff.provider_name, tariff.tariff_name))
+            return None
+
+        # 2. Direkt aus der Chargeprice-Sektion "Meine Tarife" (enthält laut Chargeprice exakt myTariffs + Ad-hoc)
+        if is_my_tariffs_section(tariff.section):
+            matched_list = _match_against_my_tariffs_list(tariff, my_tariffs or [])
+            cid, clabel = matched_list or resolve_card_identity(
+                tariff.provider_name, tariff.tariff_name, config.cards
+            )
+            if allowed_ids is not None and cid not in allowed_ids:
+                return None
+            return (cid, clabel)
+
+        # 3. Abgleich gegen die aus '#charge-card-list' ausgelesenen 'Meine Tarife'
+        if my_tariffs:
+            matched_list = _match_against_my_tariffs_list(tariff, my_tariffs)
+            if matched_list is not None:
+                cid, clabel = matched_list
+                if allowed_ids is not None and cid not in allowed_ids:
+                    return None
+                return (cid, clabel)
+
         return None
 
-    allowed_ids = set(only_card_ids) if only_card_ids else None
+    # --- Fallback: statische Regeln aus my_cards.json ---
+    if config.exclude_business_tariffs and ("(business)" in combined or "business" in t_name):
+        return None
 
     for rule in config.cards:
         if allowed_ids is not None:
@@ -82,16 +220,13 @@ def match_tariff_to_user_cards(
         if provider_ok and tariff_ok and (rule.match_provider or rule.match_tariff):
             return (rule.id, rule.label)
 
-    # Optional: Ad-hoc immer erlauben
     if config.always_include_adhoc and allowed_ids is None:
-        if t_name in {"ad-hoc", "adhoc", "direct payment", "direktzahlung"}:
+        if is_adhoc_tariff_name(t_name):
             return ("ad_hoc", "Ad-hoc / Direktzahlung")
 
-    # Optional: Im eingeloggten Chargeprice-Account bereits in "WALLET" / "Meine Tarife" hinterlegte Karten übernehmen
     if config.include_chargeprice_wallet_section and allowed_ids is None:
-        if tariff.section.strip().upper() in {"WALLET", "MEINE TARIFE"}:
-            label = f"{tariff.provider_name} – {tariff.tariff_name}".strip(" –")
-            return ("chargeprice_wallet", label or "Chargeprice Wallet")
+        if is_my_tariffs_section(tariff.section):
+            return resolve_card_identity(tariff.provider_name, tariff.tariff_name, config.cards)
 
     return None
 
