@@ -16,7 +16,25 @@ MY_TARIFFS_SECTIONS = {
     "MIJN TARIEVEN",
 }
 
-ADHOC_NAMES = {"ad-hoc", "adhoc", "direct payment", "direktzahlung"}
+# Auch Varianten wie "Ad-hoc (Credit card)" / "Ad-hoc (Kreditkarte)"
+ADHOC_NAME_RE = re.compile(r"^(ad[\s-]?hoc|direct payment|direktzahlung)\b", re.IGNORECASE)
+
+# Wörter, die in Betreibernamen nichts zur Unterscheidung beitragen
+_GENERIC_OPERATOR_WORDS = set(
+    "gmbh ag co kg kgaa se mbh ev ug und and the der die das deutschland germany europa europe energy energie "
+    "mobility charging charge recharge pulse go network station stations ladestation ladesaeule ladepark "
+    "unknown unbekannt operator betreiber stiftung cokg entwicklungsgesellschaft dienstleistung "
+    "dienstleistungen holding services service solutions stadtwerke public".split()
+)
+# Firmenname im Ladesäulenregister -> Markenname bei Chargeprice
+_OPERATOR_ALIASES = {"bp": "aral", "mblty": "rast", "tank": "rast", "smatrics": "enbw"}
+
+
+def operator_tokens(text: str) -> set[str]:
+    """Kennzeichnende Wörter eines Betreibernamens, z. B. 'EWE Go GmbH' -> {'ewe'}."""
+    norm = _norm_token((text or "").replace("ß", "ss"))
+    words = [w for w in re.findall(r"[a-z0-9]+", norm) if len(w) >= 2 and not w.isdigit()]
+    return {_OPERATOR_ALIASES.get(w, w) for w in words if w not in _GENERIC_OPERATOR_WORDS}
 
 
 def _norm_token(value: str) -> str:
@@ -36,7 +54,7 @@ def is_my_tariffs_section(section: str) -> bool:
 
 
 def is_adhoc_tariff_name(tariff_name: str) -> bool:
-    return (tariff_name or "").strip().lower() in ADHOC_NAMES
+    return bool(ADHOC_NAME_RE.match((tariff_name or "").strip()))
 
 
 def format_card_label(provider_name: str, tariff_name: str) -> str:
@@ -127,8 +145,6 @@ def _match_against_my_tariffs_list(
     p_norm = _norm_token(tariff.provider_name)
     resolved_id, _ = resolve_card_identity(tariff.provider_name, tariff.tariff_name, fallback_rules)
     for entry in my_tariffs:
-        if entry.id and resolved_id == entry.id and not resolved_id.startswith("cp_"):
-            return (entry.id, format_card_label(tariff.provider_name or entry.provider_name, entry.tariff_name))
         et_norm = _norm_token(entry.tariff_name)
         ep_norm = _norm_token(entry.provider_name)
         if not et_norm:
@@ -140,6 +156,19 @@ def _match_against_my_tariffs_list(
         # Falls in #charge-card-list nur der kombinierte Name stand (z. B. Highlighted Row ohne separates Provider-Label)
         if not ep_norm and p_norm and et_norm == _norm_token(f"{tariff.provider_name} {tariff.tariff_name}"):
             return (entry.id, entry.label)
+    # Leicht abweichende Schreibweise derselben Karte. Der Anbieter allein genügt nicht: An EWE-Go-Säulen
+    # laufen z. B. auch "Cariqa Platform Price" und Kreditkarte unter dem Anbieternamen EWE Go.
+    for entry in my_tariffs:
+        et_norm = _norm_token(entry.tariff_name)
+        if (
+            entry.id
+            and resolved_id == entry.id
+            and not resolved_id.startswith("cp_")
+            and t_norm
+            and et_norm
+            and (t_norm in et_norm or et_norm in t_norm)
+        ):
+            return (entry.id, format_card_label(tariff.provider_name or entry.provider_name, entry.tariff_name))
     return None
 
 

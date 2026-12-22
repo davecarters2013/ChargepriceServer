@@ -139,6 +139,49 @@ def test_strict_my_tariffs_matching():
     assert m_adhoc[0] == "ad_hoc"
 
 
+def test_ewe_go_station_lists_ewe_card_only_once():
+    """An EWE-Go-Säulen stehen mehrere Zeilen unter dem Anbieter EWE Go – nur eine ist die EWE-Go-Karte."""
+    from app.models import MyTariffEntry
+
+    cfg = load_cards_config(BASE_DIR / "config" / "my_cards.json")
+    mine = [MyTariffEntry(id="ewe_go", label="EWE Go", tariff_name="EWE Go", provider_name="EWE Go")]
+
+    def match(name, provider="EWE Go"):
+        tariff = ExtractedTariff(tariff_name=name, provider_name=provider, price_eur_per_kwh=0.5)
+        return match_tariff_to_user_cards(tariff, cfg, my_tariffs=mine, strict_my_tariffs=True)
+
+    assert match("EWE Go")[0] == "ewe_go"
+    assert match("Cariqa Platform Price") is None
+    assert match("Ad-hoc (Credit card)")[0] == "ad_hoc"
+    assert match("Ad-hoc (Kreditkarte)")[0] == "ad_hoc"
+
+
+def test_parse_occupancy():
+    from app.scraper import parse_occupancy
+
+    pills = ["300 kW CCS 1/2 verfügbar", "150 kW CCS 0/4 available", "22 kW Typ 2 3/4 verfügbar"]
+    assert parse_occupancy(pills, "CCS", 50) == (1, 6)
+    assert parse_occupancy(pills, "CCS", 200) == (1, 2)
+    assert parse_occupancy(["60 kW CCS 0/2 available"], "CCS", 60) == (0, 2)
+    assert parse_occupancy(["300 kW CCS 2x"], "CCS", 50) == (None, None)
+
+
+def test_operator_tokens_match_register_and_brand_names():
+    from app.cards import operator_tokens
+
+    pairs = [
+        ("EWE Go GmbH", "EWE Go"),
+        ("EnBW mobility+ AG und Co.KG", "EnBW mobility+"),
+        ("BP Europa SE", "Aral Pulse"),
+        ("Shell Deutschland GmbH", "Shell Recharge"),
+        ("Tank & Rast Entwicklungsgesellschaft mbH", "MBLTY"),
+    ]
+    for register, brand in pairs:
+        assert operator_tokens(register) & operator_tokens(brand), (register, brand)
+    assert not operator_tokens("EWE Go GmbH") & operator_tokens("Shell Recharge")
+    assert not operator_tokens("EWE Go GmbH") & operator_tokens("EnBW mobility+")
+
+
 def test_bearer_auth_and_cors():
     from app.config import settings
 
@@ -166,6 +209,9 @@ def test_bearer_auth_and_cors():
 if __name__ == "__main__":
     test_card_matching_rules()
     test_strict_my_tariffs_matching()
+    test_ewe_go_station_lists_ewe_card_only_once()
+    test_operator_tokens_match_register_and_brand_names()
+    test_parse_occupancy()
     test_health_and_cards_api()
     test_bearer_auth_and_cors()
     print("ALL_UNIT_TESTS_PASSED")

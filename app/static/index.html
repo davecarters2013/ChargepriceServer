@@ -378,7 +378,7 @@
             <small style="color:var(--muted)">${esc(s.operator || '')} · ${esc(s.address || '')}</small>
             ${s.chargeprice_url ? `<br><a href="${esc(s.chargeprice_url)}" target="_blank">In Chargeprice öffnen ↗</a>` : ''}
           </td>
-          <td>${esc(s.selected_connector || '–')}<br><small style="color:var(--muted)">${esc(s.charge_summary || '')}</small></td>
+          <td>${esc(s.selected_connector || '–')}${s.points_total ? `<br><strong style="color:${s.points_free ? 'var(--green)' : '#f87171'}">${s.points_free} von ${s.points_total} frei</strong> <small style="color:var(--muted)">(${new Date(s.points_checked_at).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })} Uhr)</small>` : ''}<br><small style="color:var(--muted)">${esc(s.charge_summary || '')}</small></td>
           <td>${cardHtml}</td>
           <td>${priceHtml}</td>
           <td>${notesHtml}</td>

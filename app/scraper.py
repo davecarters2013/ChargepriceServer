@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import unicodedata
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from app.cards import (
     is_adhoc_tariff_name,
     is_my_tariffs_section,
     match_tariff_to_user_cards,
+    operator_tokens,
     resolve_card_identity,
     tariff_sort_key,
 )
@@ -53,6 +55,22 @@ def _parse_first_float(text: str) -> Optional[float]:
     if not m:
         return None
     return float(m.group(1).replace(",", "."))
+
+
+def parse_occupancy(
+    pills: list[str], preferred_plug: str, min_power_kw: float
+) -> tuple[Optional[int], Optional[int]]:
+    """Summiert 'frei/gesamt' der Stecker-Pills mit passendem Stecker und genug Leistung."""
+    plug = (preferred_plug or "").strip().lower()
+    free = total = 0
+    for pill in pills:
+        text = pill.lower()
+        m = re.search(r"(\d+)\s*/\s*(\d+)", text)
+        if not m or (plug and plug not in text) or (_parse_first_float(text) or 0.0) < min_power_kw:
+            continue
+        free += int(m.group(1))
+        total += int(m.group(2))
+    return (free, total) if total else (None, None)
 
 
 def _parse_monthly_fee(texts: list[str]) -> Optional[float]:
@@ -412,7 +430,10 @@ class ChargepriceBrowserWorker:
         """Wählt das gewünschte Fahrzeug (z. B. Skoda Enyaq iV 80x 2023) aus, falls noch nicht aktiv."""
         await self._ensure_explore_panel(page)
         card = page.locator("#preferences #vehicleInfo .vehicle-card").first
-        if not await card.is_visible():
+        try:  # Die Karte erscheint erst einige Sekunden nach dem Laden der Seite
+            await card.wait_for(state="visible", timeout=8000)
+        except PlaywrightTimeoutError:
+            logger.warning("Fahrzeugauswahl nicht sichtbar – Fahrzeug bleibt unverändert.")
             return
 
         current_text = _norm_words(await card.inner_text())
@@ -539,111 +560,180 @@ class ChargepriceBrowserWorker:
         except Exception:
             logger.debug("Such-Pin nicht explizit erschienen für %s", coord_query)
 
-        await page.wait_for_timeout(2000)
+        await page.wait_for_timeout(1500)
 
-        # Falls bei hohem Zoom kein Marker im Ausschnitt liegt, bis zu 2 Stufen herauszoomen
-        for _ in range(2):
-            marker_count = await page.locator(".leaflet-marker-pane .cp-map-dot-marker").count()
-            if marker_count > 0:
+        # Nah heranzoomen: In der Ausgangsansicht liegen benachbarte Ladeparks nur wenige Pixel auseinander
+        zoom_in = page.locator(".leaflet-control-zoom-in").first
+        for _ in range(4):
+            if not await zoom_in.is_visible():
                 break
-            zoom_out = page.locator(".leaflet-control-zoom-out").first
-            if await zoom_out.is_visible():
-                await zoom_out.click()
-                await page.wait_for_timeout(1500)
+            await zoom_in.click()
+            await page.wait_for_timeout(400)
+        await page.wait_for_timeout(1200)
+
+        await self._open_matching_station(page, stop, min_power_kw)
+
+    async def _list_station_markers(self, page: Page, min_power_kw: float) -> list[dict]:
+        """
+        Alle Stations-Marker, nächste passende zuerst. Chargeprice zeichnet je nach Stationsdichte Punkte
+        (.cp-map-dot-marker) oder Schilder mit kW-Angabe. Jeder Marker erhält einen festen Schlüssel aus Lage
+        und Leistung (data-cp-key), der auch gilt, wenn die Karte ihre Marker neu zeichnet.
+        """
+        return await page.evaluate(
+            """(minPowerKw) => {
+                const pane = document.querySelector('.leaflet-marker-pane');
+                if (!pane) return [];
+                const pin = pane.querySelector('img.leaflet-marker-icon[src*="search.svg"]');
+                const anchor = (el, bottom) => {
+                    if (el._leaflet_pos) return { x: el._leaflet_pos.x, y: el._leaflet_pos.y };
+                    const r = el.getBoundingClientRect();
+                    return { x: r.left + r.width / 2, y: bottom ? r.bottom : r.top + r.height / 2 };
+                };
+                const ref = pin ? anchor(pin, true) : null;
+                const found = [];
+                Array.from(pane.children).forEach(el => {
+                    if (el === pin) return;
+                    const dot = el.querySelector('.cp-map-dot-marker-dot');
+                    const kw = (el.textContent || '').match(/(\\d+(?:[.,]\\d+)?)\\s*kW/i);
+                    if (!dot && !kw) return; // z. B. Auswahlring oder Werbung
+                    let power;
+                    if (kw) {
+                        power = parseFloat(kw[1].replace(',', '.'));
+                    } else {
+                        const style = (dot.getAttribute('style') || '').toLowerCase();
+                        if (style.includes('#c2e3fd') || style.includes('194, 227, 253')) power = 11;
+                        else if (style.includes('#0497ff') || style.includes('4, 151, 255')) power = 75;
+                        else if (style.includes('#006cb8') || style.includes('0, 108, 184')) power = 150;
+                        else if (style.includes('#c79b28') || style.includes('199, 155, 40')) power = 150; // Promoted
+                        else power = 22;
+                    }
+                    const pos = anchor(el, !dot);
+                    const key = [Math.round(pos.x), Math.round(pos.y), power].join('_');
+                    el.setAttribute('data-cp-key', key);
+                    found.push({ key, power, dist: ref ? Math.hypot(pos.x - ref.x, pos.y - ref.y) : 0 });
+                });
+                // Punkte kennen nur Leistungsklassen: 60 kW und 149 kW haben dieselbe Farbe (75)
+                const fits = m => m.power >= Math.min(minPowerKw, 150) || (minPowerKw < 150 && m.power === 75);
+                return found
+                    .map(m => ({ ...m, fits: fits(m) }))
+                    .sort((a, b) => (b.fits - a.fits) || (a.dist - b.dist));
+            }""",
+            min_power_kw,
+        )
+
+    async def _click_station_marker(self, page: Page, key: str) -> bool:
+        """Klickt genau diesen Marker an und wartet auf die Preisansicht."""
+        close_btn = page.locator('#sidebar button[title="close Sidebar"]').first
+        if await close_btn.count() > 0 and await close_btn.is_visible():
+            await close_btn.click()
+            await page.wait_for_timeout(300)
 
         prices = page.locator("#sidebar #pricesContent")
-        marker = page.locator('.cp-map-dot-marker[data-cp-target="1"]').first
-        # Marker werden beim Nachladen der Karte neu gezeichnet, daher bei jedem Versuch neu bestimmen
-        for attempt in range(3):
-            found = await page.evaluate(
-                """(minPowerKw) => {
-                    const pin = document.querySelector('img.leaflet-marker-icon[src*="search.svg"]');
-                    // Der Such-Pin liegt über der gesuchten Station und würde den Klick abfangen
-                    if (pin) pin.style.pointerEvents = 'none';
-                    const mapEl = document.querySelector('.leaflet-container') || document.body;
-                    const mapRect = mapEl.getBoundingClientRect();
-                    let refX = mapRect.left + mapRect.width / 2;
-                    let refY = mapRect.top + mapRect.height / 2;
-                    if (pin) {
-                        const pr = pin.getBoundingClientRect();
-                        if (pr.width > 0 && pr.height > 0) {
-                            refX = pr.left + pr.width / 2;
-                            refY = pr.bottom;
-                        }
-                    }
-
-                    const markers = Array.from(document.querySelectorAll('.leaflet-marker-pane .cp-map-dot-marker'));
-                    const candidates = markers.map((el, index) => {
-                        const r = el.getBoundingClientRect();
-                        if (r.width === 0 || r.height === 0) return null;
-                        const cx = r.left + r.width / 2;
-                        const cy = r.top + r.height / 2;
-                        const dist = Math.hypot(cx - refX, cy - refY);
-                        const dot = el.querySelector('.cp-map-dot-marker-dot');
-                        const style = ((dot && dot.getAttribute('style')) || '').toLowerCase();
-
-                        let estPower = 22;
-                        if ((style.includes('#006cb8') || style.includes('0, 108, 184')) &&
-                            !style.includes('#c2e3fd') && !style.includes('194, 227, 253')) {
-                            estPower = 150;
-                        } else if (style.includes('#0497ff') || style.includes('4, 151, 255')) {
-                            estPower = 75;
-                        } else if (style.includes('#c79b28') || style.includes('199, 155, 40')) {
-                            estPower = 150; // Promoted Station
-                        } else if (style.includes('#c2e3fd') || style.includes('194, 227, 253')) {
-                            estPower = 11;
-                        }
-                        return { index, cx, cy, dist, estPower };
-                    }).filter(Boolean);
-
-                    if (candidates.length === 0) return false;
-                    const mark = c => {
-                        markers.forEach(el => el.removeAttribute('data-cp-target'));
-                        markers[c.index].setAttribute('data-cp-target', '1');
-                        return true;
-                    };
-
-                    // Bevorzuge DC-Schnelllader (>= minPowerKw) in unmittelbarer Nähe des GPS-Punkts (<= 160 px)
-                    const nearbyFast = candidates
-                        .filter(c => c.estPower >= minPowerKw && c.dist <= 160)
-                        .sort((a, b) => a.dist - b.dist);
-                    if (nearbyFast.length > 0) return mark(nearbyFast[0]);
-
-                    const anyFast = candidates
-                        .filter(c => c.estPower >= minPowerKw)
-                        .sort((a, b) => a.dist - b.dist);
-                    if (anyFast.length > 0 && anyFast[0].dist <= 320) return mark(anyFast[0]);
-
-                    candidates.sort((a, b) => a.dist - b.dist);
-                    return mark(candidates[0]);
-                }""",
-                min_power_kw,
+        marker = page.locator(f'.leaflet-marker-pane > [data-cp-key="{key}"]').first
+        for attempt in range(2):
+            await self._list_station_markers(page, 0)  # Schlüssel erneuern, falls die Karte neu gezeichnet wurde
+            # Such-Pin und Nachbarmarker liegen oft darüber und würden den Klick abfangen
+            await page.evaluate(
+                """(key) => document.querySelectorAll('.leaflet-marker-pane > *').forEach(el => {
+                    el.style.pointerEvents = el.getAttribute('data-cp-key') === key ? 'auto' : 'none';
+                })""",
+                key,
             )
-            if not found:
-                raise RuntimeError(
-                    f"Keine Ladestation auf der Chargeprice-Karte nahe ({stop.lat:.5f}, {stop.lon:.5f}) gefunden."
-                )
-
             prev_url = page.url
             was_open = await prices.is_visible()
             try:
                 if attempt == 0:
                     await marker.click(force=True, timeout=3000)
                 else:
-                    # Direkt am Marker auslösen, falls ein anderes Element darüber liegt
                     await marker.dispatch_event("click", timeout=3000)
             except PlaywrightError as exc:
-                logger.info("Stations-Klick fehlgeschlagen (Versuch %d/3): %s", attempt + 1, exc)
-
-            for _ in range(20):
+                logger.info("Stations-Klick fehlgeschlagen (Versuch %d/2): %s", attempt + 1, exc)
+            for _ in range(16):
                 await page.wait_for_timeout(250)
                 await self._dismiss_modals(page)
                 if await prices.is_visible() and (page.url != prev_url or not was_open):
-                    await page.wait_for_timeout(800)
-                    return
-            logger.info("Preisansicht nicht geöffnet (Versuch %d/3).", attempt + 1)
+                    await page.wait_for_timeout(400)
+                    return True
+        return False
 
-        raise RuntimeError("Die Station wurde auf Chargeprice gefunden, ihre Preise ließen sich aber nicht öffnen.")
+    async def _read_open_station(self, page: Page, stop: ChargingStopInput) -> tuple[str, Optional[float]]:
+        """Betreiber der geöffneten Station und ihre Entfernung zum gesuchten Punkt in Metern."""
+        raw = await page.evaluate(
+            """() => {
+                const icon = document.querySelector('#station-info i.fa-sitemap');
+                const link = document.querySelector('#sidebar a[href*="daddr="]');
+                return {
+                    operator: icon ? (icon.parentElement.textContent || '').trim() : '',
+                    href: link ? link.getAttribute('href') : ''
+                };
+            }"""
+        )
+        m = re.search(r"daddr=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)", raw["href"] or "")
+        distance: Optional[float] = None
+        if m:
+            north = (float(m.group(1)) - stop.lat) * 111_200
+            east = (float(m.group(2)) - stop.lon) * 111_200 * math.cos(math.radians(stop.lat))
+            distance = math.hypot(north, east)
+        return raw["operator"], distance
+
+    async def _open_matching_station(self, page: Page, stop: ChargingStopInput, min_power_kw: float) -> None:
+        """
+        Öffnet die Station am gesuchten Punkt. An Ladeparks stehen mehrere Betreiber nebeneinander, daher wird
+        nach dem Öffnen geprüft, ob Betreiber und Standort stimmen, und sonst die nächste probiert.
+        """
+        markers: list[dict] = []
+        for _ in range(4):
+            markers = await self._list_station_markers(page, min_power_kw)
+            if any(m["fits"] for m in markers):
+                break
+            await page.wait_for_timeout(1200)
+
+        want = operator_tokens(stop.operator or "")
+        operator_given = bool(want)
+        if not want:
+            want = operator_tokens(stop.name or "")
+
+        seen: list[tuple[float, str, str]] = []
+        for marker in markers[:8]:
+            if not await self._click_station_marker(page, marker["key"]):
+                continue
+            operator, distance = await self._read_open_station(page, stop)
+            meters = distance if distance is not None else float(marker["dist"])
+            logger.info("Station geprüft: %s, %.0f m vom gesuchten Punkt", operator or "?", meters)
+            if meters <= 500 and want and want & operator_tokens(operator):
+                return
+            if marker["fits"] and meters <= 500:
+                seen.append((meters, marker["key"], operator or "unbekannt"))
+
+        if not seen:
+            raise RuntimeError(
+                f"Keine passende Ladestation auf Chargeprice nahe ({stop.lat:.5f}, {stop.lon:.5f}) gefunden."
+            )
+        seen.sort()
+        # Kein Betreiber stimmt überein. Mit bekanntem Betreiber nur übernehmen, wenn der Standort eindeutig ist –
+        # sonst würden Preise einer fremden Säule angezeigt.
+        nearby = [s for s in seen if s[0] <= 150]
+        if operator_given and len(nearby) != 1:
+            others = ", ".join(dict.fromkeys(s[2] for s in seen))
+            raise RuntimeError(f"{stop.operator} hat Chargeprice an diesem Standort nicht (gefunden: {others}).")
+        best = nearby[0] if nearby else seen[0]
+        if not await self._click_station_marker(page, best[1]):
+            raise RuntimeError("Die Station wurde auf Chargeprice gefunden, ihre Preise ließen sich aber nicht öffnen.")
+
+    async def _wait_for_prices(self, page: Page) -> None:
+        """Wartet, bis die Preisliste geladen ist und sich nicht mehr ändert (wird nach jeder Eingabe neu berechnet)."""
+        last, stable = "", 0
+        for _ in range(25):
+            text = await page.evaluate(
+                """() => Array.from(document.querySelectorAll('#prices .price-row'))
+                    .map(r => (r.textContent || '').replace(/\\s+/g, ' ')).join('|')"""
+            )
+            stable = stable + 1 if text and text == last else 0
+            if stable >= 3:
+                return
+            last = text
+            await page.wait_for_timeout(400)
+        logger.warning("Preisliste ist nicht zur Ruhe gekommen – lese vorhandenen Stand.")
 
     async def _set_soc_range(self, page: Page, start_soc: int, target_soc: int) -> bool:
         """
@@ -730,6 +820,21 @@ class ChargepriceBrowserWorker:
         candidate_indices = [item[2] for item in scored] if scored else []
         return available, candidate_indices
 
+    async def _read_occupancy(
+        self, page: Page, preferred_plug: str, min_power_kw: float
+    ) -> tuple[Optional[int], Optional[int]]:
+        """
+        Freie und gesamte Ladepunkte ('300 kW CCS 1/2 verfügbar') über alle passenden Stecker der Station.
+        Die Belegung lädt Chargeprice nach; manche Betreiber liefern keine.
+        """
+        for _ in range(5):
+            pills, _ = await self._list_and_pick_connectors(page, preferred_plug, min_power_kw)
+            points = parse_occupancy(pills, preferred_plug, min_power_kw)
+            if points[1] is not None:
+                return points
+            await page.wait_for_timeout(500)
+        return None, None
+
     async def _extract_tariffs_from_dom(
         self,
         page: Page,
@@ -758,8 +863,17 @@ class ChargepriceBrowserWorker:
         locked_count = 0
         lowest_locked_kwh: Optional[float] = None
 
-        for i, row in enumerate(raw_kwh):
-            total_row = raw_total[i] if i < len(raw_total) else {}
+        # Gesamtpreise über den Tarif zuordnen: Die Reihenfolge kann sich zwischen den Ansichten ändern
+        def row_key(r: dict) -> tuple:
+            return (r.get("section"), r.get("providerName"), r.get("tariffName"), tuple(r.get("notes") or []))
+
+        totals: dict[tuple, list[dict]] = {}
+        for r in raw_total:
+            totals.setdefault(row_key(r), []).append(r)
+
+        for row in raw_kwh:
+            same = totals.get(row_key(row))
+            total_row = same.pop(0) if same else {}
             kwh_val = _parse_first_float(row.get("priceText", ""))
             tot_val = _parse_first_float(total_row.get("priceText", ""))
 
@@ -923,6 +1037,7 @@ class ChargepriceBrowserWorker:
                                     await page.wait_for_timeout(900)
                                 selected_connector_text = (await pill.inner_text()).replace("\n", " ").strip()
 
+                        await self._wait_for_prices(page)
                         vis, l_cnt, l_min = await self._extract_tariffs_from_dom(page)
                         matched_here: list[ExtractedTariff] = []
                         for t in vis:
@@ -948,6 +1063,8 @@ class ChargepriceBrowserWorker:
 
                         if matching_cards:
                             break
+
+                    points_free, points_total = await self._read_occupancy(page, pref_plug, min_power)
 
                     notes: list[str] = []
                     if not soc_ok:
@@ -996,6 +1113,11 @@ class ChargepriceBrowserWorker:
                             chargeprice_url=cur_url,
                             selected_connector=selected_connector_text,
                             available_connectors=available_connectors,
+                            points_free=points_free,
+                            points_total=points_total,
+                            points_checked_at=(
+                                datetime.now(timezone.utc).isoformat() if points_total is not None else None
+                            ),
                             charge_summary=charge_summary.strip() if charge_summary else None,
                             cheapest_card=matching_cards[0] if matching_cards else None,
                             matching_my_cards=matching_cards,

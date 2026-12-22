@@ -19,6 +19,9 @@ class VehicleSpec(BaseModel):
 
 class ChargingStopInput(BaseModel):
     name: Optional[str] = Field(default=None, description="Optionaler Name des Ladestopps")
+    operator: Optional[str] = Field(
+        default=None, description="Betreiber der Säule (z. B. EWE Go), um Nachbarsäulen zu unterscheiden"
+    )
     lat: float = Field(..., ge=-90.0, le=90.0, description="Breitengrad (WGS84)")
     lon: float = Field(..., ge=-180.0, le=180.0, description="Längengrad (WGS84)")
     poi_id: Optional[str] = Field(
@@ -118,6 +121,9 @@ class StopAnalysisResult(BaseModel):
     chargeprice_url: Optional[str] = None
     selected_connector: Optional[str] = None
     available_connectors: list[str] = Field(default_factory=list)
+    points_free: Optional[int] = Field(default=None, description="Freie Ladepunkte laut Chargeprice (null = unbekannt)")
+    points_total: Optional[int] = None
+    points_checked_at: Optional[str] = None
     charge_summary: Optional[str] = None
 
     cheapest_card: Optional[ExtractedTariff] = None
