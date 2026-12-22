@@ -1148,6 +1148,11 @@ class ChargepriceBrowserWorker:
                     except Exception:
                         pass
 
+            # Die Kartenseite samt Werbung würde sonst bis zur nächsten Abfrage weiter Rechenzeit und Speicher belegen
+            try:
+                await page.goto("about:blank")
+            except PlaywrightError as exc:
+                logger.debug("Leere Seite nicht geöffnet: %s", exc)
             return results, authenticated, my_tariffs
 
 
