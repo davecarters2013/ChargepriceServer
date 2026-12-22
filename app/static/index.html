@@ -119,6 +119,14 @@
       background: rgba(255,255,255,0.85); color: #0f172a; font-size: 0.7rem;
     }
     .map small a { color: #0369a1; }
+    button.del {
+      margin: 0;
+      padding: 0.15rem 0.6rem;
+      font-size: 0.8rem;
+      background: transparent;
+      color: #fca5a5;
+      border: 1px solid #7f1d1d;
+    }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     pre {
@@ -145,6 +153,10 @@
 
     <section class="card full">
       <h2>Gespeicherte Routen</h2>
+      <div id="deleteBar" style="display:none;margin-bottom:0.5rem;font-size:0.88rem;">
+        <label><input type="checkbox" id="selectAllCb" onchange="selectAllRoutes(this.checked)" /> Alle angezeigten auswählen</label>
+        <button class="del" id="deleteSelectedBtn" style="margin-left:0.75rem;" onclick="deleteRoutes([...selectedRoutes])" disabled>Ausgewählte löschen</button>
+      </div>
       <div id="historyList" style="font-size:0.88rem;color:var(--muted);">Lade…</div>
     </section>
 
@@ -467,17 +479,66 @@
       }).join('');
     }
 
+    // Auswahl bleibt über die automatische Aktualisierung hinweg erhalten
+    const selectedRoutes = new Set();
+    let listedRoutes = [];
+
+    function updateDeleteBar() {
+      const btn = document.getElementById('deleteSelectedBtn');
+      btn.disabled = !selectedRoutes.size;
+      btn.textContent = selectedRoutes.size ? `Ausgewählte löschen (${selectedRoutes.size})` : 'Ausgewählte löschen';
+      document.getElementById('selectAllCb').checked = listedRoutes.length > 0 && selectedRoutes.size === listedRoutes.length;
+      document.getElementById('deleteBar').style.display = listedRoutes.length ? 'block' : 'none';
+    }
+
+    function selectRoute(filename, on) {
+      if (on) selectedRoutes.add(filename); else selectedRoutes.delete(filename);
+      updateDeleteBar();
+    }
+
+    function selectAllRoutes(on) {
+      selectedRoutes.clear();
+      if (on) listedRoutes.forEach(f => selectedRoutes.add(f));
+      document.querySelectorAll('#historyList input[type="checkbox"]').forEach(cb => { cb.checked = on; });
+      updateDeleteBar();
+    }
+
+    async function deleteRoutes(filenames) {
+      const what = filenames.length === 1 ? 'Diese Route' : `Diese ${filenames.length} Routen`;
+      if (!confirm(`${what} endgültig löschen? Das lässt sich nicht rückgängig machen.`)) return;
+      try {
+        for (const name of filenames) {
+          const res = await api('/api/results/' + encodeURIComponent(name), { method: 'DELETE' });
+          if (!res.ok && res.status !== 404) {
+            throw new Error(res.status === 401 ? 'API-Token fehlt oder ist falsch.' : `HTTP ${res.status}`);
+          }
+          selectedRoutes.delete(name);
+          if (shownResult && `${shownResult.route_id}.json` === name) {
+            document.getElementById('resultSection').style.display = 'none';
+          }
+        }
+      } catch (e) {
+        alert('Fehler beim Löschen: ' + e.message);
+      }
+      await refreshLists();
+    }
+
     async function loadHistory() {
       const { files } = await loadJson('/api/results');
       const box = document.getElementById('historyList');
+      listedRoutes = files.map(f => f.filename);
+      [...selectedRoutes].forEach(f => { if (!listedRoutes.includes(f)) selectedRoutes.delete(f); });
+      updateDeleteBar();
       if (!files.length) {
         box.textContent = 'Noch keine gespeicherten Routen vorhanden.';
         return;
       }
       box.innerHTML = files.map(f =>
         `<div style="padding:0.3rem 0;border-bottom:1px solid var(--border);">
+          <input type="checkbox" data-file="${esc(f.filename)}" aria-label="Route auswählen" ${selectedRoutes.has(f.filename) ? 'checked' : ''} onchange="selectRoute(this.dataset.file, this.checked)" />
           ${when(f.created_at)} — ${routeLink(f.filename, f.route_name || f.filename)}
           (${f.total_stops || 0} Stopps${f.estimated_total_cost_eur != null ? ', ' + f.estimated_total_cost_eur.toFixed(2) + ' €' : ''})
+          <button class="del" data-file="${esc(f.filename)}" onclick="deleteRoutes([this.dataset.file])">Löschen</button>
         </div>`
       ).join('');
     }

@@ -499,6 +499,39 @@ async def list_saved_results() -> dict:
     return {"files": items}
 
 
+def _forget_deleted_routes(route_ids: set[str]) -> None:
+    """Entfernt gelöschte Routen aus der Anfragenliste und aus latest.json."""
+    for job_id, job in list(_jobs.items()):
+        if job.saved_json_file and Path(job.saved_json_file).stem in route_ids:
+            del _jobs[job_id]
+
+    latest_path = settings.data_dir / "latest.json"
+    if not latest_path.exists():
+        return
+    try:
+        latest_id = json.loads(latest_path.read_text(encoding="utf-8")).get("route_id")
+    except Exception:
+        return
+    if latest_id not in route_ids:
+        return
+    remaining = sorted((settings.data_dir / "routes").glob("*.json"), key=lambda p: p.stat().st_mtime)
+    if remaining:
+        latest_path.write_bytes(remaining[-1].read_bytes())
+    else:
+        latest_path.unlink()
+
+
+@app.delete("/api/results/{filename}", dependencies=[Depends(verify_api_token)])
+async def delete_result(filename: str) -> dict:
+    """Löscht eine gespeicherte Route endgültig."""
+    target = settings.data_dir / "routes" / Path(filename).name
+    if target.suffix != ".json" or not target.is_file():
+        raise HTTPException(status_code=404, detail="Route nicht gefunden.")
+    target.unlink()
+    _forget_deleted_routes({target.stem})
+    return {"deleted": 1}
+
+
 @app.get("/api/results/latest", dependencies=[Depends(verify_api_token)])
 async def get_latest_result() -> FileResponse:
     latest_path = settings.data_dir / "latest.json"
