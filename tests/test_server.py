@@ -206,6 +206,39 @@ def test_bearer_auth_and_cors():
         settings.api_token = old_token
 
 
+def test_wallet_keeps_every_card():
+    from app.cards import build_wallet_entries
+
+    cfg = load_cards_config(BASE_DIR / "config" / "my_cards.json")
+    wallet = [
+        ("ALDI Nord", "Ad-hoc"), ("ALDI Süd", "Ad-hoc"), ("Aral/bp pulse", "Klassik-Tarif"), ("", "Pay As You Go"),
+        ("Elli (Volkswagen)", "Elli Base"), ("Elli (Volkswagen)", "Skoda Powerpass Basic"),
+        ("EnBW", "EnBW Ladetarif S"), ("EWE Go", "EWE Go"), ("IONITY", "IONITY Direct"), ("JET Strom", "Ad-hoc"),
+        ("Ladenetz", "Ad-hoc"), ("Lidl", "Ad-hoc"), ("", "MAINGAU Autostrom (Privat)"),
+        ("MBLTY (Tank & Rast)", "mblty"), ("Octopus Electroverse", "Octopus Electroverse"),
+        ("Shell Recharge", "Shell Recharge Basic"), ("Tesla", "Non-Tesla Pay As You Go / Ad-hoc"), ("", "InCharge"),
+    ]
+    entries = build_wallet_entries([{"providerName": p, "tariffName": t} for p, t in wallet], cfg.cards)
+    assert len(entries) == 18
+    assert len({e.label for e in entries}) == 18
+    assert [e.id for e in entries] == [
+        "aldi_nord", "aldi_sued", "aral_pulse_klassik", "cariqa", "elli_base", "powerpass_free", "enbw_s", "ewe_go",
+        "ionity_go", "jet_strom_app", "ad_hoc", "ad_hoc", "maingau", "mblty", "electroverse", "shell_card",
+        "tesla_free", "vattenfall_incharge",
+    ]
+
+    def match(provider, tariff):
+        price = ExtractedTariff(tariff_name=tariff, provider_name=provider, price_eur_per_kwh=0.5)
+        found = match_tariff_to_user_cards(price, cfg, my_tariffs=entries, strict_my_tariffs=True)
+        return found[0] if found else None
+
+    # Jede Karte wird in der Preisliste einer Säule wiedergefunden, gleichnamige Tarife anderer Anbieter nicht
+    for e in entries:
+        assert match(e.provider_name, e.tariff_name) in (e.id, "ad_hoc")
+    assert match("Anderer Anbieter", "Pay As You Go") is None
+    assert match("Anderer Anbieter", "Klassik-Tarif") is None
+
+
 if __name__ == "__main__":
     test_card_matching_rules()
     test_strict_my_tariffs_matching()
@@ -214,4 +247,5 @@ if __name__ == "__main__":
     test_parse_occupancy()
     test_health_and_cards_api()
     test_bearer_auth_and_cors()
+    test_wallet_keeps_every_card()
     print("ALL_UNIT_TESTS_PASSED")

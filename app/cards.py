@@ -30,6 +30,18 @@ _GENERIC_OPERATOR_WORDS = set(
 _OPERATOR_ALIASES = {"bp": "aral", "mblty": "rast", "tank": "rast", "smatrics": "enbw"}
 
 
+# Tarife, deren Name bei Chargeprice anders lautet als die Kartenbezeichnung in E-Nav
+_KNOWN_CARD_IDS = {
+    ("aral/bp pulse", "klassik-tarif"): "aral_pulse_klassik",
+    ("elli (volkswagen)", "skoda powerpass basic"): "powerpass_free",
+    ("mblty (tank & rast)", "mblty"): "mblty",
+}
+# Direktzahlung bei diesen Anbietern ist in E-Nav eine eigene Karte
+_ADHOC_CARD_IDS = {"aldi nord": "aldi_nord", "aldi sud": "aldi_sued", "jet strom": "jet_strom_app"}
+# Farbig hervorgehobene Zeilen zeigen den Anbieter in 'Meine Tarife' nur als Logo
+_LOGO_ONLY_PROVIDERS = {"pay as you go": "Cariqa", "incharge": "Vattenfall"}
+
+
 def operator_tokens(text: str) -> set[str]:
     """Kennzeichnende Wörter eines Betreibernamens, z. B. 'EWE Go GmbH' -> {'ewe'}."""
     norm = _norm_token((text or "").replace("ß", "ss"))
@@ -91,6 +103,9 @@ def resolve_card_identity(
         return ("ad_hoc", "Ad-hoc / Direktzahlung")
 
     label = format_card_label(p_name, t_name)
+    known_id = _KNOWN_CARD_IDS.get((_norm_token(p_name), _norm_token(t_name)))
+    if known_id:
+        return (known_id, label)
     combined = f"{p_name} {t_name}".strip().lower()
 
     if fallback_rules:
@@ -105,6 +120,36 @@ def resolve_card_identity(
                 return (rule.id, label)
 
     return (_slugify_card_id(label), label)
+
+
+def build_wallet_entries(rows: list[dict], fallback_rules: Optional[list[CardRule]] = None) -> list[MyTariffEntry]:
+    """
+    Macht aus den Zeilen von 'Meine Tarife' die eigenen Karten. Jede Zeile bleibt eine eigene Karte:
+    'Ad-hoc' bei ALDI und 'Ad-hoc' bei Lidl sind verschiedene Einträge.
+    """
+    entries: list[MyTariffEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for row in rows:
+        tariff = (row.get("tariffName") or "").strip()
+        provider = (row.get("providerName") or "").strip() or _LOGO_ONLY_PROVIDERS.get(_norm_token(tariff), "")
+        key = (_norm_token(provider), _norm_token(tariff))
+        if key in seen:
+            continue
+        seen.add(key)
+        if is_adhoc_tariff_name(tariff):
+            cid, label = _ADHOC_CARD_IDS.get(key[0], "ad_hoc"), format_card_label(provider, tariff)
+        else:
+            cid, label = resolve_card_identity(provider, tariff, fallback_rules)
+        entries.append(
+            MyTariffEntry(
+                id=cid,
+                label=label,
+                tariff_name=tariff,
+                provider_name=provider,
+                customer_only=bool(row.get("customerOnly")),
+            )
+        )
+    return entries
 
 
 def load_cards_config(path: Path) -> CardsConfig:

@@ -15,11 +15,11 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.cards import (
+    build_wallet_entries,
     is_adhoc_tariff_name,
     is_my_tariffs_section,
     match_tariff_to_user_cards,
     operator_tokens,
-    resolve_card_identity,
     tariff_sort_key,
 )
 from app.config import settings
@@ -379,26 +379,7 @@ class ChargepriceBrowserWorker:
                 await close_btn.click()
                 await page.wait_for_timeout(300)
 
-            entries: list[MyTariffEntry] = []
-            seen_keys: set[tuple[str, str]] = set()
-            for item in raw_selected:
-                t_name = item.get("tariffName") or ""
-                p_name = item.get("providerName") or ""
-                cid, clabel = resolve_card_identity(p_name, t_name, cards_config.cards)
-                dedup_key = (cid, clabel.lower())
-                if dedup_key in seen_keys:
-                    continue
-                seen_keys.add(dedup_key)
-                entries.append(
-                    MyTariffEntry(
-                        id=cid,
-                        label=clabel,
-                        tariff_name=t_name,
-                        provider_name=p_name,
-                        customer_only=bool(item.get("customerOnly")),
-                    )
-                )
-
+            entries = build_wallet_entries(raw_selected, cards_config.cards)
             self._save_my_tariffs_cache(entries, authenticated=self._authenticated)
             logger.info(
                 "Chargeprice 'Meine Tarife' ausgelesen (%d Karten): %s",

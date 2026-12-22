@@ -188,7 +188,7 @@ async def _execute_route_analysis(
     if req.only_card_ids is not None:
         active_ids = req.only_card_ids
     elif using_my_tariffs:
-        active_ids = [t.id for t in my_tariffs]
+        active_ids = list(dict.fromkeys(t.id for t in my_tariffs))
         if cards_cfg.always_include_adhoc and "ad_hoc" not in active_ids:
             active_ids.append("ad_hoc")
     else:
