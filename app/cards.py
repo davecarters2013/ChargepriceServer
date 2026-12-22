@@ -121,10 +121,14 @@ def save_cards_config(path: Path, config: CardsConfig) -> None:
 def _match_against_my_tariffs_list(
     tariff: ExtractedTariff,
     my_tariffs: list[MyTariffEntry],
+    fallback_rules: Optional[list[CardRule]] = None,
 ) -> Optional[tuple[str, str]]:
     t_norm = _norm_token(tariff.tariff_name)
     p_norm = _norm_token(tariff.provider_name)
+    resolved_id, _ = resolve_card_identity(tariff.provider_name, tariff.tariff_name, fallback_rules)
     for entry in my_tariffs:
+        if entry.id and resolved_id == entry.id and not resolved_id.startswith("cp_"):
+            return (entry.id, format_card_label(tariff.provider_name or entry.provider_name, entry.tariff_name))
         et_norm = _norm_token(entry.tariff_name)
         ep_norm = _norm_token(entry.provider_name)
         if not et_norm:
@@ -149,8 +153,8 @@ def match_tariff_to_user_cards(
     """
     Prüft, ob ein auf Chargeprice gefundener Tarif zu den eigenen Ladekarten gehört.
     - Wenn `strict_my_tariffs=True` (Standard bei eingeloggtem Chargeprice-Account):
-      werden AUSSCHLIESSLICH die aktuellen Karten aus 'Meine Tarife' auf Chargeprice
-      (Sektion 'Meine Tarife' bzw. ausgelesene `my_tariffs`-Liste) + optional Ad-hoc berücksichtigt.
+      werden AUSSCHLIESSLICH die gespeicherten Karten aus 'Meine Tarife' (`my_tariffs`)
+      + optional Ad-hoc berücksichtigt (bis der Nutzer per Button neu einliest).
     - Andernfalls Fallback über `config.cards` (my_cards.json).
     """
     t_name = (tariff.tariff_name or "").strip().lower()
@@ -167,24 +171,22 @@ def match_tariff_to_user_cards(
                 return ("ad_hoc", format_card_label(tariff.provider_name, tariff.tariff_name))
             return None
 
-        # 2. Direkt aus der Chargeprice-Sektion "Meine Tarife" (enthält laut Chargeprice exakt myTariffs + Ad-hoc)
-        if is_my_tariffs_section(tariff.section):
-            matched_list = _match_against_my_tariffs_list(tariff, my_tariffs or [])
-            cid, clabel = matched_list or resolve_card_identity(
-                tariff.provider_name, tariff.tariff_name, config.cards
-            )
-            if allowed_ids is not None and cid not in allowed_ids:
-                return None
-            return (cid, clabel)
-
-        # 3. Abgleich gegen die aus '#charge-card-list' ausgelesenen 'Meine Tarife'
+        # 2. Wenn 'Meine Tarife' bereits eingelesen wurden, gilt exakt dieser gespeicherte Stand
         if my_tariffs:
-            matched_list = _match_against_my_tariffs_list(tariff, my_tariffs)
+            matched_list = _match_against_my_tariffs_list(tariff, my_tariffs, config.cards)
             if matched_list is not None:
                 cid, clabel = matched_list
                 if allowed_ids is not None and cid not in allowed_ids:
                     return None
                 return (cid, clabel)
+            return None
+
+        # 3. Falls my_tariffs leer ist, direkt aus der Chargeprice-Sektion 'Meine Tarife' lesen
+        if is_my_tariffs_section(tariff.section):
+            cid, clabel = resolve_card_identity(tariff.provider_name, tariff.tariff_name, config.cards)
+            if allowed_ids is not None and cid not in allowed_ids:
+                return None
+            return (cid, clabel)
 
         return None
 

@@ -782,7 +782,12 @@ class ChargepriceBrowserWorker:
             await self._dismiss_modals(page)
 
             authenticated = await self._ensure_login(page)
-            my_tariffs = await self._read_my_tariffs_from_page(page, cards_config)
+            cached_mt = self.get_cached_my_tariffs()
+            if cached_mt.synced_at is None or (authenticated and not cached_mt.authenticated and cached_mt.count == 0):
+                # Einmalig beim ersten Lauf auslesen; danach nur noch auf expliziten Anstoß (/api/my-tariffs/sync)
+                my_tariffs = list(await self._read_my_tariffs_from_page(page, cards_config))
+            else:
+                my_tariffs = list(cached_mt.tariffs)
             strict_my_tariffs = bool(
                 cards_config.use_only_chargeprice_my_tariffs and (authenticated or len(my_tariffs) > 0)
             )
@@ -843,27 +848,6 @@ class ChargepriceBrowserWorker:
                                 selected_connector_text = (await pill.inner_text()).replace("\n", " ").strip()
 
                         vis, l_cnt, l_min = await self._extract_tariffs_from_dom(page)
-                        # Falls in der Sektion 'Meine Tarife' an dieser Säule Karten stehen, die in #charge-card-list
-                        # noch ohne Provider-Namen waren (z. B. Highlighted Row), ergänze my_tariffs laufend.
-                        existing_ids = {e.id for e in my_tariffs}
-                        cache_dirty = False
-                        for t in vis:
-                            if is_my_tariffs_section(t.section) and not is_adhoc_tariff_name(t.tariff_name):
-                                cid, clabel = resolve_card_identity(t.provider_name, t.tariff_name, cards_config.cards)
-                                if cid not in existing_ids:
-                                    my_tariffs.append(
-                                        MyTariffEntry(
-                                            id=cid,
-                                            label=clabel,
-                                            tariff_name=t.tariff_name,
-                                            provider_name=t.provider_name,
-                                        )
-                                    )
-                                    existing_ids.add(cid)
-                                    cache_dirty = True
-                        if cache_dirty:
-                            self._save_my_tariffs_cache(my_tariffs, authenticated=authenticated)
-
                         matched_here: list[ExtractedTariff] = []
                         for t in vis:
                             m = match_tariff_to_user_cards(
