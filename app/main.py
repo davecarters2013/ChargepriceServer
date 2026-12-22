@@ -202,7 +202,7 @@ async def _execute_route_analysis(
         route_id=route_id,
         route_name=req.route_name,
         created_at=now.isoformat(),
-        saved_json_file=str(settings.data_dir / rel_file),
+        saved_json_file=str(settings.data_dir / rel_file) if req.persist_json else "",
         vehicle=vehicle,
         chargeprice_authenticated=authenticated,
         card_source="chargeprice_my_tariffs" if using_my_tariffs else "my_cards_json",
@@ -213,7 +213,8 @@ async def _execute_route_analysis(
         summary=_build_summary(stop_results),
         stops=stop_results,
     )
-    _persist_result_json(resp)
+    if req.persist_json:
+        _persist_result_json(resp)
     return resp
 
 

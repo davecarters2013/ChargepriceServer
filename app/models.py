@@ -47,6 +47,10 @@ class AnalyzeRouteRequest(BaseModel):
         default=None,
         description="Optionaler Filter auf bestimmte Karten-IDs aus my_cards.json (Standard: alle aktivierten Karten)",
     )
+    persist_json: bool = Field(
+        default=True,
+        description="Wenn False (z. B. Einzelstations-Abfrage ohne Route), wird keine JSON-Datei unter routes/ abgelegt",
+    )
 
 
 class CardRule(BaseModel):
