@@ -10,6 +10,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.cards import (
@@ -508,6 +509,12 @@ class ChargepriceBrowserWorker:
             await page.locator("#sidebar #pricesContent").wait_for(state="visible", timeout=12000)
             return
 
+        # Sidebar des vorigen Stopps schließen, damit dessen Preise nicht für diesen Stopp gelesen werden
+        close_btn = page.locator('#sidebar button[title="close Sidebar"]').first
+        if await close_btn.count() > 0 and await close_btn.is_visible():
+            await close_btn.click()
+            await page.wait_for_timeout(300)
+
         await self._ensure_explore_panel(page)
         search_box = page.locator("#preferences #searchContent input#search-box").first
         await search_box.wait_for(state="visible", timeout=10000)
@@ -536,85 +543,99 @@ class ChargepriceBrowserWorker:
                 await zoom_out.click()
                 await page.wait_for_timeout(1500)
 
-        target_marker = await page.evaluate(
-            """(minPowerKw) => {
-                const pin = document.querySelector('img.leaflet-marker-icon[src*="search.svg"]');
-                const mapEl = document.querySelector('.leaflet-container') || document.body;
-                const mapRect = mapEl.getBoundingClientRect();
-                let refX = mapRect.left + mapRect.width / 2;
-                let refY = mapRect.top + mapRect.height / 2;
-                if (pin) {
-                    const pr = pin.getBoundingClientRect();
-                    if (pr.width > 0 && pr.height > 0) {
-                        refX = pr.left + pr.width / 2;
-                        refY = pr.bottom;
+        prices = page.locator("#sidebar #pricesContent")
+        marker = page.locator('.cp-map-dot-marker[data-cp-target="1"]').first
+        # Marker werden beim Nachladen der Karte neu gezeichnet, daher bei jedem Versuch neu bestimmen
+        for attempt in range(3):
+            found = await page.evaluate(
+                """(minPowerKw) => {
+                    const pin = document.querySelector('img.leaflet-marker-icon[src*="search.svg"]');
+                    // Der Such-Pin liegt über der gesuchten Station und würde den Klick abfangen
+                    if (pin) pin.style.pointerEvents = 'none';
+                    const mapEl = document.querySelector('.leaflet-container') || document.body;
+                    const mapRect = mapEl.getBoundingClientRect();
+                    let refX = mapRect.left + mapRect.width / 2;
+                    let refY = mapRect.top + mapRect.height / 2;
+                    if (pin) {
+                        const pr = pin.getBoundingClientRect();
+                        if (pr.width > 0 && pr.height > 0) {
+                            refX = pr.left + pr.width / 2;
+                            refY = pr.bottom;
+                        }
                     }
-                }
 
-                const markers = Array.from(document.querySelectorAll('.leaflet-marker-pane .cp-map-dot-marker'));
-                const candidates = markers.map((el, index) => {
-                    const r = el.getBoundingClientRect();
-                    if (r.width === 0 || r.height === 0) return null;
-                    const cx = r.left + r.width / 2;
-                    const cy = r.top + r.height / 2;
-                    const dist = Math.hypot(cx - refX, cy - refY);
-                    const dot = el.querySelector('.cp-map-dot-marker-dot');
-                    const style = ((dot && dot.getAttribute('style')) || '').toLowerCase();
+                    const markers = Array.from(document.querySelectorAll('.leaflet-marker-pane .cp-map-dot-marker'));
+                    const candidates = markers.map((el, index) => {
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) return null;
+                        const cx = r.left + r.width / 2;
+                        const cy = r.top + r.height / 2;
+                        const dist = Math.hypot(cx - refX, cy - refY);
+                        const dot = el.querySelector('.cp-map-dot-marker-dot');
+                        const style = ((dot && dot.getAttribute('style')) || '').toLowerCase();
 
-                    let estPower = 22;
-                    if ((style.includes('#006cb8') || style.includes('0, 108, 184')) &&
-                        !style.includes('#c2e3fd') && !style.includes('194, 227, 253')) {
-                        estPower = 150;
-                    } else if (style.includes('#0497ff') || style.includes('4, 151, 255')) {
-                        estPower = 75;
-                    } else if (style.includes('#c79b28') || style.includes('199, 155, 40')) {
-                        estPower = 150; // Promoted Station
-                    } else if (style.includes('#c2e3fd') || style.includes('194, 227, 253')) {
-                        estPower = 11;
-                    }
-                    return { index, cx, cy, dist, estPower };
-                }).filter(Boolean);
+                        let estPower = 22;
+                        if ((style.includes('#006cb8') || style.includes('0, 108, 184')) &&
+                            !style.includes('#c2e3fd') && !style.includes('194, 227, 253')) {
+                            estPower = 150;
+                        } else if (style.includes('#0497ff') || style.includes('4, 151, 255')) {
+                            estPower = 75;
+                        } else if (style.includes('#c79b28') || style.includes('199, 155, 40')) {
+                            estPower = 150; // Promoted Station
+                        } else if (style.includes('#c2e3fd') || style.includes('194, 227, 253')) {
+                            estPower = 11;
+                        }
+                        return { index, cx, cy, dist, estPower };
+                    }).filter(Boolean);
 
-                if (candidates.length === 0) return null;
+                    if (candidates.length === 0) return false;
+                    const mark = c => {
+                        markers.forEach(el => el.removeAttribute('data-cp-target'));
+                        markers[c.index].setAttribute('data-cp-target', '1');
+                        return true;
+                    };
 
-                // Bevorzuge DC-Schnelllader (>= minPowerKw) in unmittelbarer Nähe des GPS-Punkts (<= 160 px)
-                const nearbyFast = candidates
-                    .filter(c => c.estPower >= minPowerKw && c.dist <= 160)
-                    .sort((a, b) => a.dist - b.dist);
-                if (nearbyFast.length > 0) return nearbyFast[0];
+                    // Bevorzuge DC-Schnelllader (>= minPowerKw) in unmittelbarer Nähe des GPS-Punkts (<= 160 px)
+                    const nearbyFast = candidates
+                        .filter(c => c.estPower >= minPowerKw && c.dist <= 160)
+                        .sort((a, b) => a.dist - b.dist);
+                    if (nearbyFast.length > 0) return mark(nearbyFast[0]);
 
-                const anyFast = candidates
-                    .filter(c => c.estPower >= minPowerKw)
-                    .sort((a, b) => a.dist - b.dist);
-                if (anyFast.length > 0 && anyFast[0].dist <= 320) return anyFast[0];
+                    const anyFast = candidates
+                        .filter(c => c.estPower >= minPowerKw)
+                        .sort((a, b) => a.dist - b.dist);
+                    if (anyFast.length > 0 && anyFast[0].dist <= 320) return mark(anyFast[0]);
 
-                candidates.sort((a, b) => a.dist - b.dist);
-                return candidates[0];
-            }""",
-            min_power_kw,
-        )
-
-        if not target_marker:
-            raise RuntimeError(
-                f"Keine Ladestation auf der Chargeprice-Karte nahe ({stop.lat:.5f}, {stop.lon:.5f}) gefunden."
+                    candidates.sort((a, b) => a.dist - b.dist);
+                    return mark(candidates[0]);
+                }""",
+                min_power_kw,
             )
+            if not found:
+                raise RuntimeError(
+                    f"Keine Ladestation auf der Chargeprice-Karte nahe ({stop.lat:.5f}, {stop.lon:.5f}) gefunden."
+                )
 
-        idx = int(target_marker["index"])
-        marker_loc = page.locator(".leaflet-marker-pane .cp-map-dot-marker").nth(idx)
-        prev_url = page.url
+            prev_url = page.url
+            was_open = await prices.is_visible()
+            try:
+                if attempt == 0:
+                    await marker.click(force=True, timeout=3000)
+                else:
+                    # Direkt am Marker auslösen, falls ein anderes Element darüber liegt
+                    await marker.dispatch_event("click", timeout=3000)
+            except PlaywrightError as exc:
+                logger.info("Stations-Klick fehlgeschlagen (Versuch %d/3): %s", attempt + 1, exc)
 
-        await marker_loc.click(force=True)
-        await page.wait_for_timeout(1200)
-        await self._dismiss_modals(page)
+            for _ in range(20):
+                await page.wait_for_timeout(250)
+                await self._dismiss_modals(page)
+                if await prices.is_visible() and (page.url != prev_url or not was_open):
+                    await page.wait_for_timeout(800)
+                    return
+            logger.info("Preisansicht nicht geöffnet (Versuch %d/3).", attempt + 1)
 
-        # Fallback per direktem Mausklick auf Marker-Koordinate, falls Sidebar nicht geöffnet wurde
-        if page.url == prev_url and not await page.locator("#sidebar #pricesContent").is_visible():
-            await page.mouse.click(float(target_marker["cx"]), float(target_marker["cy"]))
-            await page.wait_for_timeout(1200)
-            await self._dismiss_modals(page)
-
-        await page.locator("#sidebar #pricesContent").wait_for(state="visible", timeout=10000)
-        await page.wait_for_timeout(800)
+        raise RuntimeError("Die Station wurde auf Chargeprice gefunden, ihre Preise ließen sich aber nicht öffnen.")
 
     async def _set_soc_range(self, page: Page, start_soc: int, target_soc: int) -> None:
         """Passt den SoC-Bereich (z. B. 20-80%) über die noUiSlider-Handles an, falls abweichend."""
