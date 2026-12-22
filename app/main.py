@@ -10,13 +10,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
 from app.cards import load_cards_config, save_cards_config
 from app.config import settings
-from app.gpx_parser import parse_gpx_route_and_stops
 from app.models import (
     AnalyzeRouteRequest,
     CardsConfig,
@@ -405,73 +404,6 @@ async def get_route_job(job_id: str) -> JobStatusResponse:
     if job is None:
         raise HTTPException(status_code=404, detail="Job-ID nicht gefunden.")
     return job
-
-
-@app.post(
-    "/api/analyze-gpx",
-    response_model=RouteAnalysisResponse,
-    dependencies=[Depends(verify_api_token)],
-)
-async def analyze_gpx(
-    file: UploadFile = File(..., description="GPX-Datei mit Route und Ladestopp-Wegpunkten (<wpt>)"),
-    start_soc: Optional[int] = Form(default=None),
-    target_soc: Optional[int] = Form(default=None),
-    min_power_kw: Optional[float] = Form(default=None),
-) -> RouteAnalysisResponse:
-    raw_bytes = await file.read()
-    try:
-        route_name, route_points, stops = parse_gpx_route_and_stops(raw_bytes)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Ungültige GPX-Datei: {exc}") from exc
-
-    for s in stops:
-        if start_soc is not None and s.start_soc is None:
-            s.start_soc = start_soc
-        if target_soc is not None and s.target_soc is None:
-            s.target_soc = target_soc
-        if min_power_kw is not None and s.min_power_kw is None:
-            s.min_power_kw = min_power_kw
-
-    req = AnalyzeRouteRequest(
-        route_name=route_name,
-        route_points=route_points,
-        charging_stops=stops,
-    )
-    return await _execute_route_analysis(req)
-
-
-@app.post(
-    "/api/jobs/gpx",
-    response_model=JobStatusResponse,
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(verify_api_token)],
-)
-async def create_gpx_job(
-    file: UploadFile = File(..., description="GPX-Datei mit Route und Ladestopp-Wegpunkten (<wpt>)"),
-    start_soc: Optional[int] = Form(default=None),
-    target_soc: Optional[int] = Form(default=None),
-    min_power_kw: Optional[float] = Form(default=None),
-) -> JobStatusResponse:
-    raw_bytes = await file.read()
-    try:
-        route_name, route_points, stops = parse_gpx_route_and_stops(raw_bytes)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Ungültige GPX-Datei: {exc}") from exc
-
-    for s in stops:
-        if start_soc is not None and s.start_soc is None:
-            s.start_soc = start_soc
-        if target_soc is not None and s.target_soc is None:
-            s.target_soc = target_soc
-        if min_power_kw is not None and s.min_power_kw is None:
-            s.min_power_kw = min_power_kw
-
-    req = AnalyzeRouteRequest(
-        route_name=route_name,
-        route_points=route_points,
-        charging_stops=stops,
-    )
-    return await create_route_job(req)
 
 
 @app.get("/api/results", dependencies=[Depends(verify_api_token)])

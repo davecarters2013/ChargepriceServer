@@ -2,22 +2,10 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from app.cards import load_cards_config, match_tariff_to_user_cards
-from app.gpx_parser import parse_gpx_route_and_stops
 from app.main import app
 from app.models import ExtractedTariff
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-
-
-def test_gpx_parser():
-    gpx_bytes = (BASE_DIR / "examples" / "sample_route.gpx").read_bytes()
-    name, route_pts, stops = parse_gpx_route_and_stops(gpx_bytes)
-    assert "Frankfurt" in name
-    assert len(route_pts) == 3
-    assert len(stops) == 1
-    assert abs(stops[0].lat - 50.0526) < 1e-4
-    assert stops[0].start_soc == 20
-    assert stops[0].target_soc == 80
 
 
 def test_card_matching_rules():
@@ -176,7 +164,6 @@ def test_bearer_auth_and_cors():
 
 
 if __name__ == "__main__":
-    test_gpx_parser()
     test_card_matching_rules()
     test_strict_my_tariffs_matching()
     test_health_and_cards_api()

@@ -57,7 +57,7 @@
     }
     .full { grid-column: 1 / -1; }
     h2 { margin-top: 0; font-size: 1.05rem; }
-    textarea, input[type="file"], input[type="number"] {
+    textarea {
       width: 100%;
       background: #0b1120;
       color: var(--text);
@@ -184,7 +184,7 @@
     </section>
 
     <section class="card">
-      <h2>1. Route + Ladestopps per JSON prüfen</h2>
+      <h2>Route + Ladestopps per JSON prüfen</h2>
       <p id="jsonInfo" style="font-size:0.83rem;color:var(--muted);margin:0.2rem 0 0.6rem;"></p>
       <textarea id="jsonInput" placeholder="Leer, solange keine Route aus der App abgefragt wird. Eigenes JSON kannst du hier einfügen (Beispiel: examples/sample_route.json)."></textarea>
       <button id="runJsonBtn" onclick="submitJson()">Auf Chargeprice prüfen & JSON speichern</button>
@@ -192,21 +192,7 @@
     </section>
 
     <section class="card">
-      <h2>2. Oder GPX-Datei (Route + &lt;wpt&gt;-Ladestopps) hochladen</h2>
-      <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml" />
-      <div style="display:flex; gap:0.5rem; margin-top:0.65rem;">
-        <div style="flex:1">
-          <label style="font-size:0.8rem;color:var(--muted)">Start-SoC (%)</label>
-          <input type="number" id="gpxStartSoc" value="20" min="5" max="90" />
-        </div>
-        <div style="flex:1">
-          <label style="font-size:0.8rem;color:var(--muted)">Ziel-SoC (%)</label>
-          <input type="number" id="gpxTargetSoc" value="80" min="10" max="100" />
-        </div>
-      </div>
-      <button id="runGpxBtn" onclick="submitGpx()">GPX auswerten & JSON speichern</button>
-
-      <h2 style="margin-top:1.4rem;">Meine Tarife (aus deinem Chargeprice-Account)</h2>
+      <h2>Meine Tarife (aus deinem Chargeprice-Account)</h2>
       <p style="font-size:0.83rem;color:var(--muted);margin:0.2rem 0 0.6rem;">
         Wird einmalig aus <strong>chargeprice.app → „Meine Tarife“</strong> ausgelesen und gespeichert – bei Änderungen einfach hier oder per Button in der E-Nav-App neu einlesen.
       </p>
@@ -360,30 +346,6 @@
       } finally {
         btn.disabled = false;
         btn.textContent = 'Auf Chargeprice prüfen & JSON speichern';
-      }
-    }
-
-    async function submitGpx() {
-      const fileInput = document.getElementById('gpxFile');
-      if (!fileInput.files.length) return alert('Bitte zuerst eine GPX-Datei auswählen.');
-      const btn = document.getElementById('runGpxBtn');
-      btn.disabled = true;
-      btn.textContent = 'Werte GPX auf chargeprice.app aus…';
-      try {
-        const fd = new FormData();
-        fd.append('file', fileInput.files[0]);
-        fd.append('start_soc', document.getElementById('gpxStartSoc').value);
-        fd.append('target_soc', document.getElementById('gpxTargetSoc').value);
-        const res = await api('/api/analyze-gpx', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Fehler beim GPX-Upload');
-        renderResult(data);
-        await init();
-      } catch (e) {
-        alert('Fehler: ' + e.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'GPX auswerten & JSON speichern';
       }
     }
 

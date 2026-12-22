@@ -1,6 +1,6 @@
 # ChargepriceServer (Proxmox LXC – FastAPI + Playwright)
 
-Server für einen **Proxmox-LXC-Container**, der eine **GPS-Route inklusive Ladestopps** (als **JSON** oder **GPX-Datei**) entgegennimmt, jeden Ladestopp vollautomatisch per Headless-Browser (Playwright Chromium) auf **`www.chargeprice.app`** (`www.chargeprice.de`) abfragt, die Preise gegen **deine feste Liste vorhandener Ladekarten** abgleicht und das Ergebnis inkl. der **günstigsten Ladekarte** in einer **JSON-Datei** speichert.
+Server für einen **Proxmox-LXC-Container**, der eine **GPS-Route inklusive Ladestopps** (als **JSON**) entgegennimmt, jeden Ladestopp vollautomatisch per Headless-Browser (Playwright Chromium) auf **`www.chargeprice.app`** (`www.chargeprice.de`) abfragt, die Preise gegen **deine feste Liste vorhandener Ladekarten** abgleicht und das Ergebnis inkl. der **günstigsten Ladekarte** in einer **JSON-Datei** speichert.
 
 ---
 
@@ -87,16 +87,6 @@ Ideal z. B. direkt aus **E-Nav** oder einem Skript:
 curl -X POST "http://<CONTAINER-IP>:8000/api/analyze-route" \
   -H "Content-Type: application/json" \
   -d @examples/sample_route.json
-```
-
-### Per GPX-Datei (`POST /api/analyze-gpx`)
-GPX-Track (`<trkpt>`) inkl. Ladestopps als `<wpt>`-Wegpunkte schicken:
-
-```bash
-curl -X POST "http://<CONTAINER-IP>:8000/api/analyze-gpx" \
-  -F "file=@examples/sample_route.gpx" \
-  -F "start_soc=20" \
-  -F "target_soc=80"
 ```
 
 ### Gespeicherte JSON-Ergebnisse abrufen
