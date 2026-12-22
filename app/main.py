@@ -27,7 +27,7 @@ from app.models import (
     StopAnalysisResult,
     VehicleSpec,
 )
-from app.scraper import browser_worker
+from app.scraper import ChargepriceLoginError, browser_worker
 
 logging.basicConfig(
     level=logging.INFO,
@@ -317,7 +317,10 @@ async def get_my_tariffs() -> MyTariffsStatusResponse:
 async def sync_my_tariffs() -> MyTariffsStatusResponse:
     """Loggt sich auf Chargeprice ein und liest live die aktuellen Karten unter 'Meine Tarife' aus."""
     cards_cfg = load_cards_config(settings.cards_config_path)
-    return await browser_worker.sync_my_tariffs(cards_cfg)
+    try:
+        return await browser_worker.sync_my_tariffs(cards_cfg)
+    except ChargepriceLoginError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/cards", response_model=CardsConfig, dependencies=[Depends(verify_api_token)])

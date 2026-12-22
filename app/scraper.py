@@ -10,6 +10,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from app.cards import (
     is_adhoc_tariff_name,
@@ -61,6 +62,10 @@ def _parse_monthly_fee(texts: list[str]) -> Optional[float]:
     if m2:
         return float(m2.group(1).replace(",", "."))
     return None
+
+
+class ChargepriceLoginError(RuntimeError):
+    """Login auf chargeprice.app trotz hinterlegter Zugangsdaten nicht möglich."""
 
 
 class ChargepriceBrowserWorker:
@@ -221,41 +226,64 @@ class ChargepriceBrowserWorker:
             return True
 
         logger.info("Führe Chargeprice-Login über Web-Formular durch...")
-        clicked = await page.evaluate(
-            """() => {
-                const els = Array.from(document.querySelectorAll('a, button, span, label, div'));
-                const target = els.find(el => {
-                    if (el.children.length > 3) return false;
-                    const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0 && r.top <= 100 && txt.length <= 60 &&
-                        /(login|log in|sign in|anmelden|einloggen)/i.test(txt);
-                });
-                if (target) { target.click(); return true; }
-                return false;
-            }"""
-        )
-        if not clicked:
-            return False
-
-        email_input = page.locator('form#sign_in input[name="sign_in_email"]')
-        pw_input = page.locator('form#sign_in input[name="sign_in_password"]')
-        submit_btn = page.locator('form#sign_in button[type="submit"]')
-
-        await email_input.wait_for(state="visible", timeout=8000)
-        await email_input.fill(settings.chargeprice_email)
-        await pw_input.fill(settings.chargeprice_password)
-        await submit_btn.click()
-
-        await page.wait_for_timeout(2500)
-        await self._dismiss_modals(page)
-        logged_in = await self._check_auth_state(page)
-        if logged_in:
-            # Nach frischem Login einmal neu laden, damit Chargeprice 'Meine Tarife' aus dem Account lädt
-            await page.goto(CHARGEPRICE_MAP_URL, wait_until="domcontentloaded")
-            await page.wait_for_timeout(1800)
+        try:
+            await self._submit_login_form(page)
             await self._dismiss_modals(page)
+            logged_in = await self._check_auth_state(page)
+            if not logged_in:
+                logger.warning("Chargeprice-Login nicht bestätigt (Zugangsdaten in .env prüfen).")
+        except Exception as exc:
+            logger.warning("Chargeprice-Login fehlgeschlagen: %s", exc)
+            self._authenticated = False
+            logged_in = False
+
+        # Neu laden: nach Erfolg für 'Meine Tarife', nach Fehlschlag um den offenen Login-Dialog zu entfernen
+        await page.goto(CHARGEPRICE_MAP_URL, wait_until="domcontentloaded")
+        await page.wait_for_timeout(1800)
+        await self._dismiss_modals(page)
         return logged_in
+
+    async def _submit_login_form(self, page: Page) -> None:
+        """Öffnet den Login-Dialog, füllt ihn aus und sendet ihn ab."""
+        pw_input = page.locator(
+            'form#sign_in input[name="sign_in_password"]:visible, input[type="password"]:visible'
+        ).first
+
+        for attempt in range(3):
+            await self._dismiss_modals(page)
+            # Innerstes Element suchen: Ein Klick auf den umgebenden Container löst den Handler nicht aus.
+            pos = await page.evaluate(
+                """() => {
+                    const matches = Array.from(document.querySelectorAll('a, button, span, label, div')).filter(el => {
+                        const txt = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && r.top <= 100 && txt.length <= 60 &&
+                            /(login|log in|sign in|anmelden|einloggen)/i.test(txt);
+                    });
+                    const target = matches.find(el => !matches.some(o => o !== el && el.contains(o)));
+                    if (!target) return null;
+                    const r = target.getBoundingClientRect();
+                    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+                }"""
+            )
+            if pos:
+                await page.mouse.click(pos["x"], pos["y"])
+            try:
+                await pw_input.wait_for(state="visible", timeout=5000)
+                break
+            except PlaywrightTimeoutError:
+                logger.info("Login-Formular nicht sichtbar (Versuch %d/3).", attempt + 1)
+        else:
+            raise RuntimeError("Login-Formular auf chargeprice.app ließ sich nicht öffnen.")
+
+        email_input = page.locator(
+            'form#sign_in input[name="sign_in_email"]:visible, '
+            'form:has(input[type="password"]) input:not([type="password"]):not([type="checkbox"]):visible'
+        ).first
+        await email_input.fill(settings.chargeprice_email, timeout=8000)
+        await pw_input.fill(settings.chargeprice_password, timeout=8000)
+        await pw_input.press("Enter")
+        await page.wait_for_timeout(2500)
 
     async def _read_my_tariffs_from_page(
         self,
@@ -366,6 +394,11 @@ class ChargepriceBrowserWorker:
             await page.wait_for_timeout(1800)
             await self._dismiss_modals(page)
             authenticated = await self._ensure_login(page)
+            if not authenticated and settings.chargeprice_email and settings.chargeprice_password:
+                # Gespeicherte 'Meine Tarife' nicht mit der Ansicht ohne Login überschreiben
+                raise ChargepriceLoginError(
+                    "Chargeprice-Login fehlgeschlagen – gespeicherte 'Meine Tarife' bleiben unverändert."
+                )
             tariffs = await self._read_my_tariffs_from_page(page, cards_config)
             return self._save_my_tariffs_cache(tariffs, authenticated=authenticated)
 
@@ -874,6 +907,11 @@ class ChargepriceBrowserWorker:
                             break
 
                     notes: list[str] = []
+                    if not authenticated and settings.chargeprice_email and settings.chargeprice_password:
+                        notes.append(
+                            "Chargeprice-Login fehlgeschlagen – Preise ohne Login abgefragt, "
+                            "ggf. fehlen eigene Karten."
+                        )
                     if strict_my_tariffs and not my_tariffs:
                         notes.append(
                             "In deinem Chargeprice-Account sind unter 'Meine Tarife' aktuell noch keine Karten hinterlegt (es wurde nur Ad-hoc geprüft)."
