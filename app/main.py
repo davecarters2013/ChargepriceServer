@@ -14,12 +14,14 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
+from app.backup import LogbookBackup, summary as backup_summary
 from app.cards import load_cards_config, save_cards_config
 from app.config import settings
 from app.models import (
     AnalyzeRouteRequest,
     CardsConfig,
     JobStatusResponse,
+    LogbookBackupRequest,
     MyTariffsStatusResponse,
     RouteAnalysisResponse,
     RouteSummary,
@@ -479,3 +481,32 @@ async def get_result_by_filename(filename: str) -> FileResponse:
     if not target.exists() or target.suffix != ".json":
         raise HTTPException(status_code=404, detail="JSON-Datei nicht gefunden.")
     return FileResponse(target, media_type="application/json", filename=safe_name)
+
+
+def reject_foreign_websites(origin: Optional[str] = Header(default=None), host: Optional[str] = Header(default=None)) -> None:
+    """Das Fahrtenbuch enthält Adressen: Fremde Webseiten im Browser dürfen es nicht abrufen oder ändern."""
+    if origin and origin.split("://", 1)[-1] != host:
+        raise HTTPException(status_code=403, detail="Zugriff von einer fremden Webseite ist nicht erlaubt.")
+
+
+_backup_access = [Depends(verify_api_token), Depends(reject_foreign_websites)]
+
+
+@app.post("/api/backup", dependencies=_backup_access)
+async def save_backup(payload: LogbookBackupRequest) -> dict:
+    """Sichert Fahrtenbuch und Lade-Protokoll der App."""
+    return LogbookBackup(settings.data_dir).save(
+        {"trips": [e.model_dump() for e in payload.trips], "charges": [e.model_dump() for e in payload.charges]},
+        {"trips": payload.deleted_trip_ids, "charges": payload.deleted_charge_ids},
+    )
+
+
+@app.get("/api/backup", dependencies=_backup_access)
+async def get_backup() -> dict:
+    """Komplette Sicherung zum Zurückspielen in die App."""
+    return LogbookBackup(settings.data_dir).load()
+
+
+@app.get("/api/backup/info", dependencies=_backup_access)
+async def get_backup_info() -> dict:
+    return backup_summary(LogbookBackup(settings.data_dir).load())

@@ -96,3 +96,9 @@ curl -X POST "http://<CONTAINER-IP>:8000/api/analyze-route" \
 - Über HTTP:
   - `GET http://<CONTAINER-IP>:8000/api/results/latest`
   - `GET http://<CONTAINER-IP>:8000/api/results`
+
+### Sicherung von Fahrtenbuch und Lade-Protokoll (E-Nav)
+- Die App schickt neue und geänderte Einträge an `POST /api/backup` und holt sie bei Bedarf (z. B. nach einer Neuinstallation) über `GET /api/backup` zurück.
+- Gespeichert wird unter `/opt/chargeprice/data/backup/logbook.json`. Entfernt werden nur Einträge, die in der App gelöscht wurden. Eine leere App überschreibt nichts.
+- Zusätzlich liegen dort Kopien der letzten 30 Tage mit Änderungen (`logbook-<Datum>.json`). Um eine davon zu nutzen, `logbook.json` durch die Kopie ersetzen.
+- Der Ordner enthält Adressen und wird deshalb von Git ignoriert. Mit gesetztem `API_TOKEN` in der `.env` ist der Abruf zusätzlich geschützt.

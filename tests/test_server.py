@@ -239,6 +239,68 @@ def test_wallet_keeps_every_card():
     assert match("Anderer Anbieter", "Klassik-Tarif") is None
 
 
+def test_logbook_backup_never_loses_entries(tmp_path):
+    from app.backup import LogbookBackup
+
+    def entry(entry_id, ts, **more):
+        return {"id": entry_id, "timestampEpochMs": ts, **more}
+
+    def save(trips=(), charges=(), gone_trips=(), gone_charges=()):
+        return LogbookBackup(tmp_path).save(
+            {"trips": list(trips), "charges": list(charges)},
+            {"trips": list(gone_trips), "charges": list(gone_charges)},
+        )
+
+    assert LogbookBackup(tmp_path).load() == {"saved_at": None, "trips": [], "charges": []}
+    result = save([entry("t1", 1), entry("t2", 2)], [entry("c1", 1, totalCostEur=10.0)])
+    assert (result["trips"], result["charges"]) == (2, 1)
+
+    # Neu installierte, leere App löscht nichts; geänderte Einträge werden ersetzt, neueste zuerst
+    assert save()["trips"] == 2
+    save([entry("t3", 3)], [entry("c1", 1, totalCostEur=12.5)])
+    data = LogbookBackup(tmp_path).load()
+    assert [t["id"] for t in data["trips"]] == ["t3", "t2", "t1"]
+    assert data["charges"][0]["totalCostEur"] == 12.5
+
+    # Nur ausdrücklich Gelöschtes verschwindet
+    save(gone_trips=["t2"], gone_charges=["unbekannt"])
+    assert [t["id"] for t in LogbookBackup(tmp_path).load()["trips"]] == ["t3", "t1"]
+
+    # Beschädigte Datei: Tageskopie wird genutzt, die defekte Datei bleibt zur Ansicht liegen
+    (tmp_path / "backup" / "logbook.json").write_text('{"trips": [', encoding="utf-8")
+    assert save([entry("t4", 4)])["trips"] == 3
+    assert list((tmp_path / "backup").glob("defekt-*.json"))
+
+    # Höchstens 30 Tageskopien
+    for day in range(1, 32):
+        (tmp_path / "backup" / f"logbook-2020-01-{day:02d}.json").write_text("{}", encoding="utf-8")
+    for copy in (tmp_path / "backup").glob("logbook-202[1-9]*.json"):
+        copy.unlink()
+    save([entry("t5", 5)])
+    assert len(list((tmp_path / "backup").glob("logbook-20*.json"))) == 30
+
+
+def test_backup_api(tmp_path):
+    from app.config import settings
+
+    old_token, old_dir = settings.api_token, settings.data_dir
+    try:
+        settings.api_token, settings.data_dir = "geheim", tmp_path
+        client = TestClient(app)
+        auth = {"X-API-Token": "geheim"}
+        assert client.get("/api/backup").status_code == 401
+        body = {"trips": [{"id": "t1", "timestampEpochMs": 1, "originName": "Köln"}], "charges": []}
+        assert client.post("/api/backup", json=body, headers=auth).json()["trips"] == 1
+        assert client.get("/api/backup", headers=auth).json()["trips"] == body["trips"]
+        assert client.get("/api/backup/info", headers=auth).json()["charges"] == 0
+        assert client.post("/api/backup", json={"trips": [{"ohne": "id"}]}, headers=auth).status_code == 422
+        # Fremde Webseiten kommen nicht an das Fahrtenbuch, das eigene Dashboard schon
+        assert client.get("/api/backup", headers={**auth, "Origin": "https://fremd.example"}).status_code == 403
+        assert client.get("/api/backup", headers={**auth, "Origin": "http://testserver"}).status_code == 200
+    finally:
+        settings.api_token, settings.data_dir = old_token, old_dir
+
+
 if __name__ == "__main__":
     test_card_matching_rules()
     test_strict_my_tariffs_matching()

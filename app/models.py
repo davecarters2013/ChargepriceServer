@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from typing import Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class GpsPoint(BaseModel):
@@ -54,6 +54,20 @@ class AnalyzeRouteRequest(BaseModel):
         default=True,
         description="Wenn False (z. B. Einzelstations-Abfrage ohne Route), wird keine JSON-Datei unter routes/ abgelegt",
     )
+
+
+class LogbookEntry(BaseModel):
+    """Fahrt oder Ladung der App. Der Server prüft nur die ID und speichert alle Felder unverändert."""
+
+    model_config = ConfigDict(extra="allow")
+    id: str = Field(..., min_length=1)
+
+
+class LogbookBackupRequest(BaseModel):
+    trips: list[LogbookEntry] = Field(default_factory=list)
+    charges: list[LogbookEntry] = Field(default_factory=list)
+    deleted_trip_ids: list[str] = Field(default_factory=list)
+    deleted_charge_ids: list[str] = Field(default_factory=list)
 
 
 class CardRule(BaseModel):

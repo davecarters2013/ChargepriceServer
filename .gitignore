@@ -12,6 +12,7 @@ data/routes/*.json
 data/latest.json
 data/browser_profile/
 data/debug_screenshots/
+data/backup/
 
 # Keep directory placeholders
 !data/.gitkeep

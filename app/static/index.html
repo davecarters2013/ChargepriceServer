@@ -160,6 +160,14 @@
       <div id="historyList" style="font-size:0.88rem;color:var(--muted);">Lade…</div>
     </section>
 
+    <section class="card full">
+      <h2>Sicherung von Fahrtenbuch und Lade-Protokoll</h2>
+      <div style="font-size:0.88rem;color:var(--muted);">
+        <span id="backupInfo">Lade…</span>
+        <a href="#" id="backupDownload" style="display:none;" onclick="downloadBackup(event)">Herunterladen</a>
+      </div>
+    </section>
+
     <section class="card full" id="resultSection" style="display:none;">
       <h2>Ergebnis: <span id="resFile"></span> — <a href="#" onclick="downloadShown(event)">JSON herunterladen</a></h2>
       <div id="resSummary"></div>
@@ -396,13 +404,17 @@
       return res.json();
     }
 
-    function downloadShown(ev) {
-      ev.preventDefault();
+    function saveJson(data, filename) {
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(shownResult, null, 2)], { type: 'application/json' }));
-      a.download = `${shownResult.route_id}.json`;
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      a.download = filename;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    function downloadShown(ev) {
+      ev.preventDefault();
+      saveJson(shownResult, `${shownResult.route_id}.json`);
     }
 
     async function showResult(ev, filename) {
@@ -562,8 +574,25 @@
       drawMap('currentMap', request ? request.route_points : [], request ? request.charging_stops : []);
     }
 
+    async function loadBackupInfo() {
+      const b = await loadJson('/api/backup/info');
+      document.getElementById('backupInfo').textContent = b.saved_at
+        ? `${b.trips} Fahrten und ${b.charges} Ladungen, zuletzt gesichert: ${when(b.saved_at)}`
+        : 'Noch keine Sicherung vorhanden. Die App sichert automatisch, sobald sie mit dem Server verbunden ist.';
+      document.getElementById('backupDownload').style.display = b.saved_at ? 'inline' : 'none';
+    }
+
+    async function downloadBackup(ev) {
+      ev.preventDefault();
+      try {
+        saveJson(await loadJson('/api/backup'), 'e-nav-sicherung.json');
+      } catch (e) {
+        alert('Fehler: ' + e.message);
+      }
+    }
+
     async function refreshLists() {
-      for (const [load, id] of [[loadCurrent, 'jsonInfo'], [loadJobs, 'jobsList'], [loadHistory, 'historyList']]) {
+      for (const [load, id] of [[loadCurrent, 'jsonInfo'], [loadJobs, 'jobsList'], [loadHistory, 'historyList'], [loadBackupInfo, 'backupInfo']]) {
         try { await load(); } catch (e) { document.getElementById(id).textContent = 'Fehler: ' + e.message; }
       }
     }
